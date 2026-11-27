@@ -64,3 +64,110 @@ wins — so any setting of the package's graph is reachable without editing the 
 sealed step: a step-through tracer sees `model`, not the package's inner steps. A worker process
 gets the op without its loaded graph and reads the package itself. `read_package(path)` returns
 `package.yaml` as plain data. Rationale: [`docs/architecture.md`](architecture.md) record 13.
+
+## Stages: reading a model at a named point (`matrainer.model_stages`)
+
+An analysis rarely wants the prediction alone. It wants the picture the network was given, a feature vector
+inside it, or what the network answered before that was turned into the caller's terms — and it must be exactly
+what the model saw, not a second copy of the preprocessing. A package's graph already holds all of it as named
+steps and record entries, so a **stage** only names one: the step, the entry there, and what the entry is.
+
+Declare the stages when the package is written:
+
+```yaml
+runnable: !class:matrainer.model_package.PackageModel
+  graph: config/model.yaml
+  weights: {flow.network.op.model.checkpoint_path: runs/a/best.ckpt}
+  output_dir: ./runs/a/package
+  stages:
+    model_input:  {step: prepare, entry: model_input, type: Image, frame: model}
+    latent:       {step: network, entry: latent, type: Embedding}
+    model_output: {step: network, entry: logits, type: Logits}
+    output:       {step: network, entry: predictions, type: Label, frame: record}
+```
+
+| Stage | What it is |
+| --- | --- |
+| `model_input` | what the network is given, after every preprocessing step |
+| `latent` | one feature vector per record, from inside the network |
+| `feature_map` | a spatial map from inside the network (say its `stride`) |
+| `model_output` | what the network answers, before postprocessing |
+| `output` | the prediction — the one stage every staged package declares |
+
+A package may declare stages of its own beside these. Each stage names a top-level step of the graph and an
+entry; `type`, `frame` (`record` or `model`) and `per` (what one record gives there: `record`, or what there are
+several of) are for the reader, and anything else written (a `stride`) is kept. A stage naming a step the graph
+does not have is refused when the package is written.
+
+The entries inside the network come from the predict step. recordstream's `ModelPredict` takes `taps` — record
+entry to the dotted path of a module inside the model, whose output is written under that entry — and `raw`, the
+entry the raw output is written under:
+
+```yaml
+flow:
+  prepare:
+    op: !class:recordstream.ops.structure.CopyField {src: image, dst: model_input}
+  network:
+    op: !class:recordstream.ops.predict.ModelPredict
+      model: !class:mypackage.Classifier {checkpoint_path: ""}
+      key: model_input
+      output: predictions
+      raw: logits
+      taps: {latent: backbone.global_pool}
+    from: prepare
+outputs: network
+```
+
+Reading a stage is running the package's own graph up to that step — the steps inference runs, and no others:
+
+```yaml
+- !class:matrainer.model_stages.ModelStage
+  path: $PROJECT_ROOT/runs/a/package
+  to: latent
+  output: embedding          # also written under this entry
+```
+
+```python
+from matrainer.model_stages import AnalysisModel
+
+model = AnalysisModel("runs/a/package")
+model.stages()["latent"].type                # 'Embedding'
+vectors = model.transform(records, to="latent")
+model.space_id("latent")                     # 'b41f0c…'
+```
+
+### Which data may be compared: the space id
+
+`stage_space_id(path, stage, overrides)` names the *space* a stage's data is in. Two packages give the same id
+exactly when the steps on the stage's lineage, their settings and the content of the weights they load are the
+same. So:
+
+- a step AFTER the stage does not change it — two packages that differ only in their postprocessing share the
+  space of their `model_input` and `latent`;
+- another weights file changes the id of every stage at or after the step that loads it, and of none before;
+- where the package folder is does not matter;
+- a setting that only says where or how fast a step runs (`device`, `batch_size`, `workers`) is left out.
+
+Compare, or keep under one name, only data whose ids are equal.
+
+### The box level of a detector: `PoolBoxes`
+
+A detector's features belong to the whole picture. `PoolBoxes` gives each box a vector of its own by pooling a
+feature-map stage over the cells the box covers:
+
+```yaml
+- !class:matrainer.model_stages.ModelStage {path: runs/a/package, to: feature_map}
+- !class:matrainer.model_stages.PoolBoxes {features: feature_map, boxes: target, stride: 32, output: box_latent}
+```
+
+`box_latent` is an `[N, C]` array, row `i` for box `i`. Which boxes it is given decides what the vectors mean:
+the labelled boxes give every labelled object a vector, also one the detector missed; the detector's own give
+one per detection.
+
+The boxes are taken from the frame they are stated in (`boxes_frame`, the stored picture by default) into the
+network's input (`frame`, `model` by default) through the mappings the record carries — the ones the package's
+resizing step wrote (`ResizeDetection(frame: model)`, or `ModelPredict(model_frame: model)` for a detector that
+resizes inside itself; recordstream's `frames`) — and divided by `stride`. A box
+covers every cell it overlaps and at least the cell under its centre; `pool` is `mean` or `max`; a box wholly
+outside the map gets a row of `nan`. When the record carries no mapping and the boxes' canvas does not fit the
+map, the op refuses: the picture was resized on the way and a guess would pool the wrong cells.

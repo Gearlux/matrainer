@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **A model package declares stages** — `PackageModel(stages=)` writes the named points of its graph an analysis
+  may read (`model_input`, `latent`, `feature_map`, `model_output`, `output`, or its own) into `package.yaml`.
+  `ModelStage(path, to)` takes a record to a stage by running the package's own graph up to that step;
+  `AnalysisModel(path)` does the same from Python (`stages()`, `transform(records, to=)`); `stage_space_id` names
+  the space a stage's data is in, equal for two packages exactly when the steps up to the stage, their settings and
+  their weights are (`matrainer.model_stages`).
+- **`PoolBoxes`** — one feature vector per box, a feature-map stage pooled over the cells each box covers; boxes
+  stated on the stored picture are taken into the network's frame by the record's frame mappings.
+
 ## [0.1.0a3] — 2026-11-26
 
 ### Added

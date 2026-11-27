@@ -238,6 +238,8 @@ class PackageModel:
         class_names: The model's classes, id order. Written as ``class_names.json`` and listed in the
             package file; empty = the package names none.
         description: One line saying what the model is, for a reader of the package file.
+        stages: The named points of the graph an analysis may read: stage name -> ``{step, entry, type, frame,
+            per}`` (``matrainer.model_stages``). Empty = the package declares none.
 
     Example::
 
@@ -256,6 +258,7 @@ class PackageModel:
         weight_files: PackageFiles = "copy",
         class_names: Optional[List[str]] = None,
         description: str = "",
+        stages: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         self.graph = graph
         self.weights = weights
@@ -264,6 +267,7 @@ class PackageModel:
         self.weight_files = weight_files
         self.class_names = class_names
         self.description = description
+        self.stages = stages
 
     def run(self) -> str:
         """Write the package; returns its folder (the path a :class:`ModelPackage` takes)."""
@@ -293,6 +297,9 @@ class PackageModel:
         document, paths = confluid.load(str(entry), until="document", return_paths=True)
         if not isinstance(document, dict) or "flow" not in document:
             raise ValueError(f"PackageModel: the graph {entry} has no `flow:` — a package runs a flow graph")
+        from matrainer.model_stages import check_stages
+
+        stages = check_stages(self.stages, [str(name) for name in document["flow"]], owner="PackageModel")
 
         staging = out.with_name(out.name + ".partial")
         if staging.exists():
@@ -312,6 +319,8 @@ class PackageModel:
             "class_names": list(self.class_names) if self.class_names else None,
             "packages": _package_versions(document),
         }
+        if stages:
+            info["stages"] = {name: stage.to_dict() for name, stage in stages.items()}
         if self.class_names:
             save_class_names(list(self.class_names), staging)
         (staging / PACKAGE_FILE).write_text(

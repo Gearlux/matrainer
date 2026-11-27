@@ -1,0 +1,307 @@
+"""Model stages — the named points of a package's graph an analysis may read.
+
+Two graphs. The first is the package tests' smallest one (``PutField`` standing in for every step), so what a
+stage returns says which steps ran. The second runs a real two-layer network through recordstream's
+``ModelPredict`` with a tap, so a stage's data is what the network computed.
+"""
+
+import pickle
+from pathlib import Path
+from typing import Any, Dict
+
+import numpy as np
+import pytest
+from recordstream.items import Label
+
+from matrainer.model_package import PackageModel, read_package
+from matrainer.model_stages import AnalysisModel, ModelStage, Stage, package_stages, stage_space_id
+
+_GRAPH = """\
+flow:
+  pre:
+    op: !class:recordstream.ops.structure.PutField {key: model_input, value: 1}
+  predict:
+    op: !class:recordstream.ops.structure.PutField {key: weights, value: ""}
+    from: pre
+  post:
+    op: !class:recordstream.ops.structure.PutField {key: predictions, value: x}
+    from: predict
+outputs: post
+"""
+
+_SLOT = "flow.predict.op.value"
+
+_STAGES: Dict[str, Dict[str, Any]] = {
+    "model_input": {"step": "pre", "entry": "model_input", "type": "Image", "frame": "model"},
+    "model_output": {"step": "predict", "entry": "weights"},
+    "output": {"step": "post", "entry": "predictions", "type": "Label", "frame": "record"},
+}
+
+
+@pytest.fixture
+def source(tmp_path: Path) -> Path:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "model.yaml").write_text(_GRAPH)
+    (root / "best.pth").write_bytes(b"weights v1")
+    return root
+
+
+def _package(source: Path, out: Path, graph: str = _GRAPH, weights: bytes = b"weights v1", **kwargs: Any) -> str:
+    (source / "model.yaml").write_text(graph)
+    (source / "best.pth").write_bytes(weights)
+    settings: Dict[str, Any] = {
+        "graph": str(source / "model.yaml"),
+        "weights": {_SLOT: str(source / "best.pth")},
+        "output_dir": str(out),
+        "stages": _STAGES,
+        **kwargs,
+    }
+    return PackageModel(**settings).run()
+
+
+def _values(record: Any) -> Dict[str, Any]:
+    assert record is not None
+    return {key: getattr(value, "value", value) for key, value in record.items()}
+
+
+class TestAPackageDeclaresItsStages:
+    def test_the_package_file_lists_them(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "pkg")
+        assert read_package(path)["stages"]["model_input"] == {
+            "step": "pre",
+            "entry": "model_input",
+            "type": "Image",
+            "frame": "model",
+            "per": "record",
+        }
+        stages = package_stages(path)
+        assert list(stages) == ["model_input", "model_output", "output"]
+        assert stages["output"] == Stage("output", "post", "predictions", type="Label", frame="record")
+
+    def test_what_else_a_stage_says_is_kept(self, source: Path, tmp_path: Path) -> None:
+        stages = {**_STAGES, "feature_map": {"step": "predict", "entry": "weights", "stride": 16, "per": "record"}}
+        path = _package(source, tmp_path / "pkg", stages=stages)
+        assert package_stages(path)["feature_map"].more == {"stride": 16}
+
+    def test_a_package_without_stages_declares_none(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "pkg", stages=None)
+        assert "stages" not in read_package(path) and package_stages(path) == {}
+
+    @pytest.mark.parametrize(
+        ("stages", "said"),
+        [
+            ({"output": {"step": "nowhere", "entry": "x"}}, "not a top-level step"),
+            ({"output": {"step": "post"}}, "names no `entry`"),
+            ({"latent": {"step": "predict", "entry": "x"}}, "lack 'output'"),
+        ],
+    )
+    def test_a_stage_the_graph_cannot_give_is_refused_when_the_package_is_written(
+        self, source: Path, tmp_path: Path, stages: Dict[str, Any], said: str
+    ) -> None:
+        with pytest.raises(ValueError, match=said):
+            _package(source, tmp_path / "pkg", stages=stages)
+        assert not (tmp_path / "pkg").exists()
+
+
+class TestModelStageRunsTheGraphUpToAStage:
+    def test_a_stage_stops_at_its_step(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "pkg")
+        assert _values(ModelStage(path=path, to="model_input")({"image": 0})) == {"image": 0, "model_input": 1}
+        middle = _values(ModelStage(path=path, to="model_output")({"image": 0}))
+        assert sorted(middle) == ["image", "model_input", "weights"] and middle["weights"].endswith("best.pth")
+        last = _values(ModelStage(path=path)({"image": 0}))
+        assert sorted(last) == ["image", "model_input", "predictions", "weights"]
+
+    def test_the_data_can_be_written_under_another_entry_too(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "pkg")
+        record = _values(ModelStage(path=path, to="model_input", output="picture")({"image": 0}))
+        assert record["picture"] == record["model_input"] == 1
+
+    def test_an_override_reaches_the_graph(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "pkg")
+        op = ModelStage(path=path, to="model_input", overrides={"flow.pre.op.value": 7})
+        assert _values(op({}))["model_input"] == 7
+        op.overrides = {"flow.pre.op.value": 8}
+        assert _values(op({}))["model_input"] == 8
+
+    def test_a_stage_the_package_lacks_is_refused_naming_the_ones_it_has(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "pkg")
+        with pytest.raises(ValueError, match=r"declares no stage 'latent' \(its stages: \['model_input'"):
+            ModelStage(path=path, to="latent")({})
+
+    def test_a_stage_whose_entry_the_step_did_not_write_is_refused(self, source: Path, tmp_path: Path) -> None:
+        stages = {**_STAGES, "latent": {"step": "predict", "entry": "absent"}}
+        path = _package(source, tmp_path / "pkg", stages=stages)
+        with pytest.raises(KeyError, match="wrote no such entry"):
+            ModelStage(path=path, to="latent")({})
+
+    def test_constructing_reads_nothing_and_it_pickles_without_its_graph(self, source: Path, tmp_path: Path) -> None:
+        assert ModelStage(path="nowhere", to="latent")._inner is None
+        op = ModelStage(path=_package(source, tmp_path / "pkg"), to="model_input")
+        op({})
+        copied = pickle.loads(pickle.dumps(op))
+        assert copied._inner is None and _values(copied({}))["model_input"] == 1
+
+
+class TestASpaceIdNamesWhatTheDataWasMadeBy:
+    def test_it_is_the_same_wherever_the_package_is_written(self, source: Path, tmp_path: Path) -> None:
+        first = _package(source, tmp_path / "one")
+        second = _package(source, tmp_path / "elsewhere" / "two")
+        for stage in _STAGES:
+            assert stage_space_id(first, stage) == stage_space_id(second, stage)
+        assert len({stage_space_id(first, stage) for stage in _STAGES}) == 3
+
+    def test_a_step_after_the_stage_does_not_change_it(self, source: Path, tmp_path: Path) -> None:
+        first = _package(source, tmp_path / "one")
+        changed = _package(source, tmp_path / "two", graph=_GRAPH.replace("value: x", "value: y"))
+        assert stage_space_id(first, "model_input") == stage_space_id(changed, "model_input")
+        assert stage_space_id(first, "model_output") == stage_space_id(changed, "model_output")
+        assert stage_space_id(first, "output") != stage_space_id(changed, "output")
+
+    def test_a_step_before_it_and_other_weights_do(self, source: Path, tmp_path: Path) -> None:
+        first = _package(source, tmp_path / "one")
+        earlier = _package(source, tmp_path / "two", graph=_GRAPH.replace("value: 1", "value: 2"))
+        weights = _package(source, tmp_path / "three", weights=b"weights v2")
+        assert stage_space_id(first, "model_input") != stage_space_id(earlier, "model_input")
+        assert stage_space_id(first, "model_input") == stage_space_id(weights, "model_input")  # before the weights
+        assert stage_space_id(first, "model_output") != stage_space_id(weights, "model_output")
+
+    def test_an_override_is_part_of_it_unless_it_only_says_where_to_run(self, source: Path, tmp_path: Path) -> None:
+        path = _package(source, tmp_path / "one")
+        plain = stage_space_id(path, "model_input")
+        assert stage_space_id(path, "model_input", {"flow.pre.op.value": 5}) != plain
+        assert ModelStage(path=path, to="model_input").space_id == plain
+
+
+class _Net:
+    """Built lazily, as a checkpointed wrapper is: a two-layer network with fixed weights."""
+
+    def __init__(self, checkpoint_path: str = "") -> None:
+        self.checkpoint_path = checkpoint_path
+        self._net: Any = None
+
+    def solidify(self) -> None:
+        import torch
+
+        torch.manual_seed(0)
+        body = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(6, 4))
+        self._net = torch.nn.ModuleDict({"body": body, "head": torch.nn.Linear(4, 2)})
+
+    def get_submodule(self, path: str) -> Any:
+        return self._net.get_submodule(path)
+
+    def __call__(self, batch: Any) -> Any:
+        return self._net["head"](self._net["body"](batch))
+
+
+_TORCH_GRAPH = """\
+flow:
+  prepare:
+    op: !class:recordstream.ops.structure.CopyField {src: image, dst: model_input}
+  network:
+    op: !class:recordstream.ops.predict.ModelPredict
+      model: !class:tests.test_model_stages._Net {checkpoint_path: ""}
+      key: model_input
+      output: predictions
+      raw: logits
+      device: cpu
+      taps: {latent: body}
+    from: prepare
+outputs: network
+"""
+
+
+class TestStagesOfARealNetwork:
+    def test_each_stage_gives_what_the_network_computed(self, source: Path, tmp_path: Path) -> None:
+        torch = pytest.importorskip("torch")
+        stages = {
+            "model_input": {"step": "prepare", "entry": "model_input", "type": "Image", "frame": "model"},
+            "latent": {"step": "network", "entry": "latent", "type": "Embedding"},
+            "model_output": {"step": "network", "entry": "logits", "type": "Logits"},
+            "output": {"step": "network", "entry": "predictions", "type": "Label"},
+        }
+        path = PackageModel(
+            graph=str(_write(source, _TORCH_GRAPH)),
+            weights={"flow.network.op.model.checkpoint_path": str(source / "best.pth")},
+            output_dir=str(tmp_path / "pkg"),
+            stages=stages,
+        ).run()
+        model = AnalysisModel(path)
+        records = [{"image": torch.full((2, 3), float(value))} for value in (0.0, 1.0)]
+
+        assert list(model.stages()) == ["model_input", "latent", "model_output", "output"]
+        latents = model.transform(records, to="latent")
+        assert [latent.shape for latent in latents] == [(4,), (4,)] and not np.allclose(latents[0], latents[1])
+        logits = model.transform(records[1], to="model_output")
+        assert logits.shape == (2,)
+        prediction = model.transform(records[1])
+        assert isinstance(prediction, Label) and prediction.value == int(np.argmax(logits))
+        assert model.transform(records[0], to="model_input") is records[0]["image"]
+        assert model.space_id("latent") != model.space_id("model_input")
+        assert model.space_id("latent") == stage_space_id(path, "latent", {"flow.network.op.device": "mps"})
+
+
+def _write(source: Path, graph: str) -> Path:
+    (source / "model.yaml").write_text(graph)
+    return source / "model.yaml"
+
+
+class TestPoolBoxesGivesEachBoxAVector:
+    def _map(self) -> np.ndarray:
+        # 2 channels over a 4x4 map: channel 0 holds the cell's column, channel 1 its row.
+        columns, rows = np.meshgrid(np.arange(4.0), np.arange(4.0))
+        return np.stack([columns, rows]).astype(np.float32)
+
+    def _record(self, boxes: Any, canvas: Any = (64, 64)) -> Dict[str, Any]:
+        from recordstream.items import Boxes
+
+        return {"feature_map": self._map(), "target": Boxes(boxes=boxes, canvas=canvas)}
+
+    def test_a_box_is_the_mean_of_the_cells_it_covers(self) -> None:
+        from matrainer.model_stages import PoolBoxes
+
+        out = PoolBoxes(stride=16)(self._record([[0, 0, 32, 16], [16, 32, 64, 64], [40, 40, 41, 41]]))
+        assert out["box_latent"].tolist() == [[0.5, 0.0], [2.0, 2.5], [2.0, 2.0]]
+        assert PoolBoxes(stride=16, pool="max")(self._record([[0, 0, 32, 16]]))["box_latent"].tolist() == [[1.0, 0.0]]
+
+    def test_a_box_outside_the_map_has_no_vector_and_no_boxes_give_none(self) -> None:
+        from matrainer.model_stages import PoolBoxes
+
+        out = PoolBoxes(stride=16)(self._record([[70, 0, 90, 10], [-20, -20, 8, 8]]))["box_latent"]
+        assert np.isnan(out[0]).all() and out[1].tolist() == [0.0, 0.0]
+        assert PoolBoxes(stride=16)(self._record([]))["box_latent"].shape == (0, 2)
+
+    def test_boxes_of_the_stored_picture_are_taken_through_the_records_frames(self) -> None:
+        from recordstream.frames import add_step
+
+        from matrainer.model_stages import PoolBoxes
+
+        # stored 128x256, resized to the network's 64x64: a box on the stored picture's right half.
+        record = add_step(self._record([[128, 0, 256, 128]], canvas=(128, 256)), "model", (0.25, 0.5, 0.0, 0.0))
+        assert PoolBoxes(stride=16)(record)["box_latent"].tolist() == [[2.5, 1.5]]
+        in_model = PoolBoxes(stride=16, boxes_frame="model")(self._with_boxes(record, [[32, 0, 64, 64]]))
+        assert in_model["box_latent"].tolist() == [[2.5, 1.5]]
+
+    def _with_boxes(self, record: Dict[str, Any], boxes: Any) -> Dict[str, Any]:
+        from recordstream.items import Boxes
+
+        return {**record, "target": Boxes(boxes=boxes)}
+
+    def test_a_resized_picture_without_its_frame_is_refused_not_guessed(self) -> None:
+        from matrainer.model_stages import PoolBoxes
+
+        with pytest.raises(ValueError, match="carries no mapping into the frame 'model'"):
+            PoolBoxes(stride=16)(self._record([[0, 0, 10, 10]], canvas=(128, 256)))
+        with pytest.raises(ValueError, match="carries no mapping"):
+            PoolBoxes(stride=16)({"feature_map": self._map(), "target": np.array([[0, 0, 10, 10]])})
+
+    def test_what_is_wrong_is_said(self) -> None:
+        from matrainer.model_stages import PoolBoxes
+
+        with pytest.raises(ValueError, match="`stride` is unset"):
+            PoolBoxes()(self._record([]))
+        with pytest.raises(KeyError, match="no 'target' entry"):
+            PoolBoxes(stride=16)({"feature_map": self._map()})
+        with pytest.raises(ValueError, match="not a .C, H, W. feature map"):
+            PoolBoxes(stride=16)({"feature_map": np.zeros(4), "target": np.zeros((0, 4))})

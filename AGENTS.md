@@ -13,7 +13,7 @@ Experiment tracking plus the workspace's shared trainer machinery (user-authoriz
 |---|---|
 | tracking | `tracking/`: `Tracker` + `TrackerGroup` (`base.py`); `ResilientTracker` (`resilient.py`); six backends, one file each (csv, mlflow, tensorboard, wandb, aim, clearml); `manifest.py`, `provenance.py`, `render.py`, `system.py` |
 | trainer API | `TrainerRunnable` (`runnable.py`) → family bases `TorchTrainerRunnable`, `KerasTrainerRunnable` → machinery bases `LightningRunnable`, `TorchLoopRunnable`, `FastaiRunnable`, `KerasRunnable`, `TensorFlowRunnable`, `HuggingFaceRunnable`, `JaxLoopRunnable`, `MlxLoopRunnable` |
-| framework-free | `metric_slots`, `metric_names`, `metric_functions`, `uri`, `run_names`, `checkpoints`, `artifacts`, `model_package` |
+| framework-free | `metric_slots`, `metric_names`, `metric_functions`, `uri`, `run_names`, `checkpoints`, `artifacts`, `model_package`, `model_stages` |
 | `matrainer.torch` | `load_lightning_checkpoint`, `TorchModelFile`, metric helpers, `resolve_device`, dump spellings |
 | CLI | `cli.py` (factory), `console.py` (the `matrainer` binary), `_exports.py`, `sweep/` |
 
@@ -171,6 +171,15 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   `request` is what `confluid.load` was given (the entry graph included, the weight slots, the
   overrides), for a reader that needs the same document at another stage
   (`::test_load_package_graph_gives_the_graph_the_op_runs`, `::test_load_package_graph_names_its_caller_in_a_refusal`).
+- Stages (`matrainer.model_stages`, `tests/test_model_stages.py`): a stage is a top-level step of the package's graph plus
+  an entry, declared under `stages:` of the package file by `PackageModel(stages=)`; `output` is the one mandatory
+  stage. `ModelStage` reads one by running the package's OWN graph up to the stage's step (through
+  `load_package_graph`) — never a second copy of a preprocessing or a hook of its own; an entry inside the network is
+  the predict step's (`ModelPredict(taps=, raw=)`). `stage_space_id` hashes the stage's lineage as markers, the weights
+  by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step after the stage never changes it.
+- `PoolBoxes` pools a `[C, H, W]` feature map over boxes taken into the network's frame by the record's `frames`
+  (recordstream); with no mapping it accepts only boxes whose canvas fits the map and refuses otherwise, never
+  assuming a stretch. numpy only.
 - A compiled form of a package (torpaido's `compiled.yaml` + artifact) lives in `<package>/compiled/<name>/`
   by default; `PackageModel` replacing the package deletes them, as intended — they were of the old weights
   (§13 amendment). matrainer never reads or writes that folder.
