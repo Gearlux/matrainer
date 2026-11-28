@@ -170,6 +170,30 @@ metric.fold(kept_rows(store, rows.producer, metric, ["a", "c"]))     # {'small_o
 `kept_rows` reads a row back by the metric's own output names, whatever entry `keys` wrote each under, and
 names the record that has no kept row.
 
+### One store for several programs
+
+A row is found again when three things are the same: the store's folder, the producer (the wrapped ops, every
+setting of theirs, the files named) and the record's id. Two programs that run the same `Derive` block over the
+same store therefore share its rows: the second runs the wrapped ops on no record the first one scored.
+
+- **Name the same folder** in each program's graph (`root:`). The store has no default folder.
+- **Write the same block** in both graphs: the same ops, settings and files give the same producer.
+- **Give the record the same id.** The id is recordstream's to decide: two programs that read the same folder the
+  same way agree on it.
+- **The record must carry its id** under `record_id`. recordstream's `IdentifiedSource` writes it; a program that
+  runs a graph over records of its own hands it over with each record.
+- **Tell the store when a run ends.** `Derive` writes to its store every 256 values and when it is closed. A
+  program that runs a graph itself flushes the store at the end of a run (`store.flush()`), or the last rows never
+  reach the disk.
+
+Keep there what depends on the record alone, because a kept row is never computed again:
+
+- The model's answer (the inner `Derive` above) is safe to share.
+- A metric's numbers also depend on the truth. Keep them where the truth does not change; where annotations are
+  edited, put the metric after the `Derive`, so it is computed from the kept answer and the truth of the moment.
+- A step whose settings are changed after its first record keeps its rows under the first settings' name: wrap
+  only steps whose settings stay as the graph wrote them.
+
 ## The value over the records an app keeps
 
 An app that runs a graph over its records usually keeps each record's numbers in a cache of its own: the
