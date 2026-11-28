@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **A Hub training's saved folders can predict** — `HuggingFaceRunnable` hands its `Trainer` the task's
+  processor (the new hook `_processing_class()`, `None` for a task that has none), so every folder the
+  `Trainer` saves holds the processor's settings beside the model. A training keeps its model by pinning
+  the `Trainer`'s own saving (`training_arguments: {save_strategy: epoch, save_only_model: true,
+  save_total_limit: 1}`); the default stays to save nothing.
 - **A package's weights may be a folder** — `PackageModel(weights={slot: <folder>})` holds a model its library
   keeps as several files read from one folder (settings, weights, the settings of what prepares its input):
   the folder is copied whole into `weights/<its name>/`, a link as the file it points to, and the slot is

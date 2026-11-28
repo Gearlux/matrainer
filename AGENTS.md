@@ -272,7 +272,12 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   objects, traces steps over locals (never `self`), builds the optimizer outside the graph.
   `HuggingFaceRunnable`: `report_to="none"` + `log_history` replay, a config-pinned
   `TrainingArguments` key beats the floor, no `train_metrics` param, `metric_key_prefix="test"`,
-  no module-level transformers import. Jax jits each step once; mlx `mx.eval`s parameters,
+  no module-level transformers import. Its `Trainer` is handed the task's processor through the hook
+  `_processing_class()` (`None` = the task has none, and then no such argument is passed), so every folder the
+  `Trainer` saves holds the processor's settings and can predict; the floor stays `save_strategy: "no"` — a
+  training keeps its model by pinning the `Trainer`'s own saving on `training_arguments`, never by a save of
+  the base's own (`tests/test_huggingface_family.py::test_a_tasks_processor_is_handed_to_the_trainer`,
+  `::test_a_task_without_a_processor_builds_its_trainer_without_one`). Jax jits each step once; mlx `mx.eval`s parameters,
   optimizer state and loss every step. `FastaiRunnable` keeps `from fastai.callback import
   schedule`.
 - A base change ships with every consumer updated in the same workspace change.

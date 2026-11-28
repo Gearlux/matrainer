@@ -225,6 +225,17 @@ class HuggingFaceRunnable(TorchTrainerRunnable):
         """
         return None
 
+    def _processing_class(self) -> Optional[Any]:
+        """The task's processor, for the ``Trainer`` to save beside every model it saves; ``None`` = the task
+        has none.
+
+        A checkpoint that shapes its own input (a detector's image processor: its resize, its normalization) is
+        half a model without those settings: a folder the ``Trainer`` saved without them loads, and cannot prepare
+        an input. Told the processor (``processing_class``), the ``Trainer`` writes them into every folder it saves
+        — the ones a config asks for by pinning ``save_strategy`` on ``training_arguments``.
+        """
+        return None
+
     # ---- sentinel resolution + the deliberate no-op builders -------------------------------- #
     def _resolve_task_defaults(self) -> None:
         """The family resolution first (loss + torchmetrics tasks), then the name-list hook."""
@@ -290,6 +301,9 @@ class HuggingFaceRunnable(TorchTrainerRunnable):
             "compute_metrics": self._metrics_hook(split),
             "callbacks": [flow(cb) for cb in (self.callbacks or [])] or None,
         }
+        processor = self._processing_class()
+        if processor is not None:
+            kwargs["processing_class"] = processor
         trainer = flow(self.trainer, **kwargs)
         factory = self._trainer_factory()
         if factory is not None:

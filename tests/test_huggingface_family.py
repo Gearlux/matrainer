@@ -144,6 +144,39 @@ def test_the_trainer_factory_seam_replaces_only_the_unoverridden_default() -> No
     assert _Hooked()._trainer_factory() is None
 
 
+def _handed_to_the_trainer(runnable: HuggingFaceRunnable, monkeypatch: Any) -> Dict[str, Any]:
+    """The keyword arguments ``_build_trainer`` gives the ``trainer`` slot."""
+    handed: Dict[str, Any] = {}
+
+    def _fake_flow(slot: Any, **kwargs: Any) -> Any:
+        if slot is runnable.trainer:
+            handed.update(kwargs)
+        return slot
+
+    monkeypatch.setattr("matrainer.huggingface.trainer.flow", _fake_flow)
+    runnable._build_trainer()
+    return handed
+
+
+def test_a_task_without_a_processor_builds_its_trainer_without_one(monkeypatch: Any) -> None:
+    """Three of the four tasks shape their batches themselves: their Trainer is built as it always was."""
+    runnable = _Hooked()
+    assert runnable._processing_class() is None
+    assert "processing_class" not in _handed_to_the_trainer(runnable, monkeypatch)
+
+
+def test_a_tasks_processor_is_handed_to_the_trainer(monkeypatch: Any) -> None:
+    """A Trainer that knows the processor saves its settings beside every model it saves — without them a saved
+    folder cannot prepare a picture, so it cannot predict."""
+    processor = object()
+
+    class _WithProcessor(_Hooked):
+        def _processing_class(self) -> Optional[Any]:
+            return processor
+
+    assert _handed_to_the_trainer(_WithProcessor(), monkeypatch)["processing_class"] is processor
+
+
 def test_the_default_metrics_hook_is_none() -> None:
     """No hook wired = the Trainer reports its loss only — what a task scoring OUTSIDE the
     Trainer (detection's decode + torchmetrics pass) wants."""
