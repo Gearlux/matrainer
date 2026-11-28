@@ -4,6 +4,8 @@ Per-split metric slots, the metrics a hand-written loop cannot average, what a m
 
 Runnable twin: [`examples/metrics.py`](../examples/metrics.py) — the metric-spec rules, the batch-averaging error measured, and the name translation.
 
+A metric your own project defines — scored per record, over any slice and in these same slots — is on its own page: [Record metrics](record-metrics.md).
+
 ## Per-split metric slots (`matrainer.metric_slots`, no extra needed)
 
 A training runnable typically takes `metrics` (what **every** split measures) plus

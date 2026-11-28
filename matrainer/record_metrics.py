@@ -1,0 +1,297 @@
+"""Record metrics — a metric a project or a workspace defines itself, as a row per record and a fold.
+
+A metric over records has two halves:
+
+* **per record** — the model's predictions and the truth give a few plain numbers, the record's *row*
+  (how many small objects it holds, how many of them were found);
+* **over any set of rows** — the rows give the metric's value, the *fold* (the recall on small objects).
+
+The split is what makes one definition serve everywhere. The rows are computed once per record and kept
+(:class:`recordstream.ops.derive.Derive`, by record id), so the value over a slice of a dataset is the fold of
+that slice's rows and no model runs for it; an app sorts its records by a row's column; and a training loop
+keeps the rows of an epoch and folds them at its end (:class:`matrainer.torch.TorchRecordMetric`).
+
+The value is a FOLD and never a mean of per-record values: three records with 2 of 2, 0 of 1 and 1 of 2 small
+objects found have a recall of 3 / 5 = 0.6, while their own recalls average 0.5.
+
+A metric is a :class:`RecordMetric`: recordstream's :class:`~recordstream.algorithm.Algorithm` — the settings,
+the entries read and the entries written, declared once as slots — plus :meth:`RecordMetric.fold`::
+
+    @configurable(task="detection", role="metric")
+    class SmallObjectRecall(RecordMetric):
+        max_side: float = Param(default=32.0, doc="A box is small when its longer side is under this.")
+        predictions: Boxes = Input(doc="The detections.")
+        target: Boxes = Input(doc="The annotated boxes.")
+        small_objects: int = Output(doc="Annotated small objects.")
+        small_found: int = Output(doc="Those the detector found.")
+
+        def compute(self):                     # one record
+            ...
+            return {"small_objects": objects, "small_found": found}
+
+        def fold(self, rows):                  # any set of rows
+            found = sum(row["small_found"] for row in rows)
+            return {"small_object_recall": found / sum(row["small_objects"] for row in rows)}
+
+**Why an Algorithm and not a base class of its own.** The per-record half is "read named record entries,
+write named record entries", which is what an ``Algorithm`` already is: the op, the type check on the way
+in, the ``keys`` that name another entry and the chain checker's ``consumes`` / ``produces`` exist once
+there. What a metric reads is then READ OFF its inputs (:func:`metric_needs`) rather than written a second
+time beside the code that reads them, where nothing would hold the two together.
+
+**Two names carry the meaning.** The input ``predictions`` is the model's output and the input ``target``
+the truth it is compared with (a metric that reads no truth declares none) — the entries a model package and
+a dataset write, and the two values a training loop hands a metric.
+
+**Each output is a plain number and a column of its own.** It is one record entry, so it is one table of a
+derived store: what an app filters and sorts on.
+
+**Why matrainer.** The same argument as :mod:`matrainer.metric_slots` beside it: this is the metrics
+vocabulary. The module imports confluid and recordstream's algorithm only — no ML framework — so a
+framework-free loop and an app use it as they are; the torchmetrics side lives in :mod:`matrainer.torch`.
+It is not re-exported from the package root, which is the tracking surface.
+"""
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union, get_args
+
+from confluid.registry import get_registry, marks
+from loggair import get_logger
+from recordstream.algorithm import Algorithm, AlgorithmSlot, algorithm_spec
+from recordstream.items import item_types
+from recordstream.ops.contract import ANY_TYPE
+
+if TYPE_CHECKING:  # annotation only: the store is handed in, never built here
+    from recordstream.storage.derived import DerivedStore
+
+logger = get_logger(__name__)
+
+__all__ = [
+    "PREDICTIONS",
+    "TARGET",
+    "MetricNeeds",
+    "RecordMetric",
+    "declared_item",
+    "kept_rows",
+    "list_metrics",
+    "metric_needs",
+    "offered_metrics",
+    "why_not",
+]
+
+#: The input a metric reads the model's output from.
+PREDICTIONS = "predictions"
+#: The input a metric reads the truth from. A metric that compares with no truth declares no such input.
+TARGET = "target"
+
+#: Names a slot of a metric may not take, beyond the ones an ``Algorithm`` already reserves.
+_OWN_NAMES = frozenset({"fold"})
+
+
+class RecordMetric(Algorithm):
+    """Base class of a record metric: an ``Algorithm`` whose outputs are a record's row, plus :meth:`fold`.
+
+    Declare the settings as ``Param`` slots, the model's output as the input ``predictions``, the truth as the
+    input ``target`` (leave it out when the metric compares with none), and each number of the row as an
+    ``Output``. ``compute(self)`` gives one record's row; :meth:`fold` gives the value over any set of rows.
+
+    As an op a metric reads its inputs from the record entries of the same names and adds its outputs
+    (``keys`` names other entries). ``run(predictions=..., target=...)`` gives the row without a record.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        taken = sorted(
+            name for name, value in vars(cls).items() if isinstance(value, AlgorithmSlot) and name in _OWN_NAMES
+        )
+        if taken:
+            raise TypeError(
+                f"{cls.__name__}: the slot name {taken[0]!r} is taken by RecordMetric itself; rename the slot"
+            )
+        super().__init_subclass__(**kwargs)
+
+    def fold(self, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, float]:
+        """The metric's value over ``rows``, by name.
+
+        Args:
+            rows: One mapping per record, each holding every output of :meth:`compute` by name. Any set of
+                rows is a valid argument: a whole dataset's, one class's, the ones a filter keeps.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement fold(rows) — the value over any set of rows, each row "
+            "holding the outputs of compute() by name"
+        )
+
+
+@dataclass(frozen=True)
+class MetricNeeds:
+    """What a record metric must be given, read off its inputs.
+
+    Attributes:
+        output: The item type its ``predictions`` input is declared as (``Boxes``), as a model package's
+            ``output`` stage names its type; ``*`` for an input that is no item type (a plain array).
+        target: The item type of its ``target`` input, ``*`` likewise; blank when it reads no truth.
+    """
+
+    output: str
+    target: str = ""
+
+
+def declared_item(annotation: Any) -> Optional[type]:
+    """The registered item class a slot is declared as (also inside ``Optional`` / ``Annotated``), else ``None``."""
+    registered = item_types()
+    for candidate in (annotation, *get_args(annotation)):
+        if isinstance(candidate, type) and issubclass(candidate, registered):
+            return candidate
+    return None
+
+
+def _type_name(annotation: Any) -> str:
+    """The registered item type's name, as the chain checker and a package's stages spell it; else ``*``."""
+    found = declared_item(annotation)
+    if found is None:
+        return ANY_TYPE
+    registered = item_types()
+    return next(klass.__name__ for klass in found.__mro__ if klass in registered)
+
+
+def _name_of(metric: Union[type, RecordMetric]) -> str:
+    return metric.__name__ if isinstance(metric, type) else type(metric).__name__
+
+
+def metric_needs(metric: Union[type, RecordMetric]) -> MetricNeeds:
+    """What ``metric`` (a class or an instance) reads: the item types of its ``predictions`` and ``target`` inputs.
+
+    Raises:
+        TypeError: the metric declares no ``predictions`` input.
+
+    Example::
+
+        metric_needs(SmallObjectRecall)        # MetricNeeds(output='Boxes', target='Boxes')
+    """
+    inputs = {slot.name: slot for slot in algorithm_spec(metric).inputs}
+    if PREDICTIONS not in inputs:
+        raise TypeError(
+            f"{_name_of(metric)} declares no input named {PREDICTIONS!r}: a record metric reads the model's "
+            f"output under that name (its inputs: {sorted(inputs) or 'none'})"
+        )
+    target = _type_name(inputs[TARGET].annotation) if TARGET in inputs else ""
+    return MetricNeeds(output=_type_name(inputs[PREDICTIONS].annotation), target=target)
+
+
+def why_not(needs: MetricNeeds, output: str, target: str = "") -> str:
+    """Why a metric that needs ``needs`` cannot score a model giving ``output`` on records carrying ``target``.
+
+    Args:
+        needs: What the metric reads (:func:`metric_needs`).
+        output: The item type of the model's output (its package's ``output`` stage).
+        target: The item type of the records' truth; blank when they carry none.
+
+    Returns:
+        The reason in words; ``""`` when the metric can run.
+    """
+    if needs.output != ANY_TYPE and needs.output != output:
+        return f"it reads {needs.output} predictions, and the model gives {output or 'no output it names'}"
+    if needs.target and not target:
+        kind = "" if needs.target == ANY_TYPE else f"{needs.target} "
+        return f"it compares with each record's {kind}truth, and the records carry none"
+    if needs.target not in ("", ANY_TYPE) and needs.target != target:
+        return f"it compares with a {needs.target} truth, and the records carry a {target}"
+    return ""
+
+
+def list_metrics(task: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Every registered record metric with what it reads and gives.
+
+    Lists what the confluid registry holds: a metric is found once its module was imported. A caller that
+    wants every installed package's metrics loads their entry points first
+    (``confluid.registry.load_configurables()``), as a discovery service does for its other classes.
+
+    Args:
+        task: Keep only the metrics registered for this task (``detection``, ``classification``, …).
+
+    Returns:
+        One ``{"metric", "class", "task", "output", "target", "gives"}`` dict per metric, by name: the
+        registry key, the importable path, the task it was registered for (blank for none), the two item
+        types of :class:`MetricNeeds`, and the names of the numbers a row holds.
+    """
+    registry = get_registry()
+    rows: List[Dict[str, Any]] = []
+    for key in sorted(registry.list_classes(task=task)):
+        found = registry.get_class(key)
+        if not (isinstance(found, type) and issubclass(found, RecordMetric)):
+            continue
+        try:
+            needs = metric_needs(found)
+        except TypeError as exc:  # one metric that reads no predictions must not blank the list
+            logger.debug(f"list_metrics: {key} left out — {exc}")
+            continue
+        rows.append(
+            {
+                "metric": key,
+                "class": f"{found.__module__}.{found.__qualname__}",
+                "task": marks(found).task or "",
+                "output": needs.output,
+                "target": needs.target,
+                "gives": [slot.name for slot in algorithm_spec(found).outputs],
+            }
+        )
+    return rows
+
+
+def offered_metrics(output: str, target: str = "", task: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Every registered record metric with whether a model and a dataset allow it, and in words why not.
+
+    Args:
+        output: The item type of the model's output — the ``type`` of its package's ``output`` stage.
+        target: The item type of the records' truth, as the dataset declares it; blank for none.
+        task: Keep only the metrics registered for this task.
+
+    Returns:
+        :func:`list_metrics`' rows, each with ``offered`` and ``why`` (blank when offered).
+
+    Example::
+
+        offered_metrics(output="Boxes", target="Boxes")
+    """
+    rows = list_metrics(task=task)
+    for row in rows:
+        row["why"] = why_not(MetricNeeds(output=row["output"], target=row["target"]), output, target)
+        row["offered"] = not row["why"]
+    return rows
+
+
+def kept_rows(
+    store: "DerivedStore", producer: str, metric: RecordMetric, record_ids: Sequence[str]
+) -> List[Dict[str, Any]]:
+    """The rows a ``Derive`` kept for ``record_ids``, ready for ``metric.fold`` — no model runs.
+
+    Each output of the metric is a table of the store under ``producer``; a row is read back by the metric's
+    own output names, whatever entry ``keys`` had each written under.
+
+    Args:
+        store: The derived store the rows were kept in.
+        producer: What they were kept under: the ``producer`` of the ``Derive`` that wraps the metric.
+        metric: The metric, with the ``keys`` it was run with.
+        record_ids: The records to read, in the order their rows come back.
+
+    Raises:
+        KeyError: a record has no kept row; the message names it.
+
+    Example::
+
+        metric.fold(kept_rows(store, rows.producer, metric, ids_the_filter_keeps))
+    """
+    names = [slot.name for slot in algorithm_spec(metric).outputs]
+    tables = {name: store.table(producer, entry) for name, entry in zip(names, metric.produces)}
+    rows: List[Dict[str, Any]] = []
+    for record_id in record_ids:
+        row: Dict[str, Any] = {}
+        for name, table in tables.items():
+            if record_id not in table:
+                raise KeyError(
+                    f"kept_rows: no {name!r} of {type(metric).__name__} is kept for the record {record_id!r} "
+                    f"under producer {producer}; run the records through the Derive that keeps it first"
+                )
+            row[name] = table.get(record_id)
+        rows.append(row)
+    return rows

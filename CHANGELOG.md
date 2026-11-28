@@ -19,6 +19,13 @@ All notable changes to this project are documented here. The format follows
   and `internal_model(stage)` is the step's model as inference runs it.
 - **`PoolBoxes`** — one feature vector per box, a feature-map stage pooled over the cells each box covers; boxes
   stated on the stored picture are taken into the network's frame by the record's frame mappings.
+- **Record metrics** — a metric a project defines itself, as a row per record and a fold over any set of rows
+  (`matrainer.record_metrics.RecordMetric`: a recordstream `Algorithm` reading `predictions` and `target`, plus
+  `fold(rows)`). Its rows are kept by record id through recordstream's `Derive`, so a slice is folded from kept rows
+  without running the model (`kept_rows`); `offered_metrics(output=, target=)` lists the metrics a model and a
+  dataset allow and says why another is not; `matrainer.torch.TorchRecordMetric` puts one in a `metrics:` slot
+  beside the torchmetrics ones
+  ([`docs/record-metrics.md`](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md)).
 
 ## [0.1.0a3] — 2026-11-26
 

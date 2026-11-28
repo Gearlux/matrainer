@@ -1422,3 +1422,95 @@ within this backend. What you may not do: hoist the rule onto `Tracker` as a sha
 in a backend whose library does not impose it; make it private again (another MLflow-speaking tracker
 imports it); rename a name MLflow already accepts; or drop the pin to the installed MLflow's own
 validators, which is what keeps every one of these claims measured rather than remembered.
+
+---
+
+## 16. A project's own metric is a row per record and a fold, on recordstream's `Algorithm` (2026-11-28)
+
+### Context
+
+A metric was a torchmetrics object, a keras metric or a function name, depending on the framework, and it existed
+only inside a training loop: it saw batches, kept its own state and gave one number per split. Three things could
+not be done with it. A project's own metric had no home that every engine and every app could read. A value over a
+slice of a dataset (one class, the records a filter keeps) meant running the model again over that slice. And an
+app could not sort its records by how badly the model did on each, because nothing was kept per record.
+
+### Decision
+
+A metric over records is two halves: per record, the model's predictions and the truth give a row of plain
+numbers; over any set of rows, a fold gives the value. `matrainer.record_metrics.RecordMetric` is recordstream's
+`Algorithm` plus `fold(rows)`.
+
+- **`Algorithm`, not a base of matrainer's own.** The per-record half reads named record entries and writes named
+  record entries, which is what an `Algorithm` is: the op, the type check on the way in, `keys` and the chain
+  checker's `consumes` / `produces` are written once there. A design sketch had `needs = Needs(...)` written beside
+  a `row(record)` method; nothing would have held that declaration to the entries the method reads. Here
+  `metric_needs` reads the two item types off the inputs `predictions` and `target`.
+- **Two input names carry the meaning.** `predictions` is the model's output and `target` the truth: the entries a
+  model package and a dataset write, and the two values a training loop hands a metric. That is what lets one
+  definition run over records and in a loop without a mapping setting.
+- **Each output is one plain number, one record entry, one table.** A row is not one mapping-valued entry: a
+  mapping is nothing an app can sort or filter on.
+- **The rows are kept by recordstream's `Derive`, nested.** The inner `Derive` keeps `predictions` under the model;
+  the outer keeps the metric's outputs under what its inner ops build to, which is the inner `Derive` (the model)
+  and the metric with its settings. So a row is never read for another model, and another setting of the metric
+  reads the kept predictions. matrainer adds no store and no cache key; `kept_rows` only reads.
+- **`TorchRecordMetric` is written out in the slot.** It is a torchmetrics `Metric`, so every existing path takes it
+  as it is — the per-split merge, `build_metric_collection`, `clone(prefix=)`, the scalar reporting, the run
+  document. The alternative, a bare record metric in a `metrics:` slot, changes `build_metric_collection` and the
+  `MetricsSpec` type every torch trainer declares; it can follow once it is wanted.
+- **The rows in a loop are a plain list, not torchmetrics states.** A state is a tensor, and a row holds whatever
+  numbers the metric gives, exactly. The price is paid openly: `forward` is overridden (torchmetrics' own saves and
+  restores registered states around a batch and would drop the kept rows), and an evaluation on several processes
+  is refused rather than folded per process.
+
+### Consequences
+
+Measured on 2026-11-28 with three hand-built records and a metric "recall on objects under 32 pixels" (rows: 2 of 2,
+0 of 1 and 1 of 2 found): the fold over all three is 0.6, over the first and the third 0.75, while the mean of the
+three per-record recalls is 0.5. With a stand-in model that counts its runs: a first pass ran it 3 times, a second
+pass 0 times, a slice folded from the store 0 times, another setting of the metric 0 times, another model 3 times.
+In one `MetricCollection` beside torchmetrics' `MeanAveragePrecision`, fed two batches (2 records, then 1), the
+wrapper reported `val/small_object_recall` 0.6; a restated accuracy equalled torchmetrics' `MulticlassAccuracy` at
+batch sizes 7 and 50.
+
+The producer of the outer `Derive` includes the inner one's settings as written, its store's `root` among them, so
+moving a store gives the rows a new producer: a recomputation of the rows from the kept predictions, never a wrong
+value. An input declared as a plain array names no item type and is offered for every model output; recordstream
+has no item type for probabilities or logits yet. A metric whose fold needs more than one number per record and
+output (a per-detection list) writes it as an output all the same, but a derived store keeps it as one value, not a
+column.
+
+### Example
+
+```python
+from recordstream.algorithm import Input, Output
+from recordstream.items import Boxes
+
+from matrainer.record_metrics import RecordMetric, metric_needs
+
+
+class Detections(RecordMetric):
+    predictions: Boxes = Input(doc="The detections.")
+    detections: int = Output(doc="How many there are.")
+
+    def compute(self):
+        return {"detections": len(self.predictions.boxes)}
+
+    def fold(self, rows):
+        return {"detections_per_record": sum(row["detections"] for row in rows) / len(rows)}
+
+
+metric = Detections()
+row = metric.run(predictions=Boxes(boxes=[[0, 0, 4, 4], [2, 2, 6, 6]]))     # {'detections': 2}
+metric.fold([row, {"detections": 0}])                                       # {'detections_per_record': 1.0}
+metric_needs(Detections)                                                    # MetricNeeds(output='Boxes', target='')
+```
+
+### What you may change
+
+A third input name with a fixed meaning (a picture, a mask of what to ignore) once a loop can hand it over; the
+wording of `why_not`; a bare record metric accepted by `build_metric_collection`; rows as torchmetrics states for
+evaluation on several processes, as long as a row's numbers stay exact. What you may not do: write what a metric
+reads a second time beside its inputs; average per-record values where a fold is meant; give the rows a store, a
+cache key or a staleness rule of matrainer's own; or let a record metric's module import an ML framework.

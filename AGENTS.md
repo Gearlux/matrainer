@@ -13,7 +13,7 @@ Experiment tracking plus the workspace's shared trainer machinery (user-authoriz
 |---|---|
 | tracking | `tracking/`: `Tracker` + `TrackerGroup` (`base.py`); `ResilientTracker` (`resilient.py`); six backends, one file each (csv, mlflow, tensorboard, wandb, aim, clearml); `manifest.py`, `provenance.py`, `render.py`, `system.py` |
 | trainer API | `TrainerRunnable` (`runnable.py`) → family bases `TorchTrainerRunnable`, `KerasTrainerRunnable` → machinery bases `LightningRunnable`, `TorchLoopRunnable`, `FastaiRunnable`, `KerasRunnable`, `TensorFlowRunnable`, `HuggingFaceRunnable`, `JaxLoopRunnable`, `MlxLoopRunnable` |
-| framework-free | `metric_slots`, `metric_names`, `metric_functions`, `uri`, `run_names`, `checkpoints`, `artifacts`, `model_package`, `model_stages` |
+| framework-free | `metric_slots`, `metric_names`, `metric_functions`, `record_metrics`, `uri`, `run_names`, `checkpoints`, `artifacts`, `model_package`, `model_stages` |
 | `matrainer.torch` | `load_lightning_checkpoint`, `TorchModelFile`, metric helpers, `resolve_device`, dump spellings |
 | CLI | `cli.py` (factory), `console.py` (the `matrainer` binary), `_exports.py`, `sweep/` |
 
@@ -263,6 +263,22 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   (`tests/test_metric_functions.py`).
 - `build_metric_collection` sizes only templates that DECLARE the dimension (`inspect.signature`,
   never `confluid.accepts_key`) and have not pinned it (`tests/test_metrics.py::TestSizingKwargs`).
+- `record_metrics` (§16): a project's own metric is a `RecordMetric` — recordstream's `Algorithm` (inputs
+  `predictions` and `target`, each output one plain number) plus `fold(rows)`. Never a second op base, and never a
+  hand-written declaration of what it reads: `metric_needs` reads the two item types off the inputs. A value is the
+  FOLD of rows, never a mean of per-record values. Top level, no ML framework, not re-exported
+  (`tests/test_record_metrics.py::TestTheKnownAnswer`, `::TestWhatAMetricReads`,
+  `::test_the_module_loads_no_ml_framework`).
+- Rows are kept by recordstream's `Derive`, nested — the inner keeps `predictions` under the model, the outer the
+  metric's outputs under model and metric settings — never a store or a cache key of matrainer's own; each output is
+  a table of its own, and `kept_rows` reads a row back by the metric's output names
+  (`tests/test_record_metrics.py::TestTheRowsAreKeptByRecordId`).
+- Whoever chooses metrics for a model and a dataset asks `offered_metrics(output=, target=)`; a refusal is `why_not`'s
+  words (`tests/test_record_metrics.py::TestFindingMetrics`).
+- `TorchRecordMetric` is a torchmetrics `Metric` written out in the slot's YAML: `build_metric_collection` and
+  `MetricsSpec` do not know record metrics. Its rows are a plain list, not torchmetrics states, so it overrides
+  `forward` (torchmetrics' own would drop the kept rows) and refuses an evaluation on several processes; a metric
+  beside it gives what it gives alone (`tests/test_torch_record_metric.py`).
 
 ## `matrainer.torch`, `matrainer.lightning`, `matrainer.keras`
 

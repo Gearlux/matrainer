@@ -1,0 +1,212 @@
+# Record metrics
+
+A metric your project or your workspace defines itself: a row per record, a fold over any set of rows, the rows kept by record id, and the same definition scored in a training loop.
+
+Runnable twin: [`examples/record_metrics.py`](../examples/record_metrics.py) — three records scored by hand, a slice folded from kept rows without running the model, and the metric in a torchmetrics collection.
+
+## A row per record, a fold over rows (`matrainer.record_metrics`, no extra needed)
+
+A metric over records has two halves:
+
+1. **Per record:** the model's predictions and the truth give a few plain numbers, the record's *row*.
+2. **Over any set of rows:** the rows give the metric's value, the *fold*.
+
+The example below asks: of the annotated objects under 32 pixels, how many did the detector find?
+
+| record | small objects | found | why |
+| --- | --- | --- | --- |
+| a | 2 | 2 | both found; a 100-pixel object is not counted |
+| b | 1 | 0 | the one detection overlaps the object by 3 % |
+| c | 2 | 1 | the other object is detected as the wrong class |
+
+Over all three records the recall is 3 / 5 = 0.6. Over a and c alone it is 3 / 4 = 0.75. The mean of the
+three per-record recalls is 0.5, which is not the answer: a metric's value is a fold over its rows, never an
+average of per-record values.
+
+```python
+from confluid import configurable
+from recordstream.algorithm import Input, Output, Param
+from recordstream.items import Boxes
+
+from matrainer.record_metrics import RecordMetric
+
+
+@configurable(task="detection", role="metric")
+class SmallObjectRecall(RecordMetric):
+    max_side: float = Param(default=32.0, doc="A box is small when its longer side is under this many pixels.")
+    iou: float = Param(default=0.5, doc="The overlap a detection of the same class needs to find an object.")
+    predictions: Boxes = Input(doc="The detections.")
+    target: Boxes = Input(doc="The annotated boxes.")
+    small_objects: int = Output(doc="Annotated small objects.")
+    small_found: int = Output(doc="Those the detector found.")
+    small_missed: int = Output(doc="Those it missed.")
+
+    def compute(self):                      # one record -> its row
+        ...
+        return {"small_objects": objects, "small_found": hits, "small_missed": objects - hits}
+
+    def fold(self, rows):                   # any set of rows -> the value
+        objects = sum(row["small_objects"] for row in rows)
+        found = sum(row["small_found"] for row in rows)
+        return {"small_object_recall": found / objects if objects else float("nan")}
+```
+
+A record metric is a recordstream `Algorithm` plus `fold`:
+
+- A `Param` is a setting. Do not write `__init__`; the constructor is made from the settings.
+- The input named `predictions` is the model's output. The input named `target` is the truth it is compared
+  with; a metric that compares with no truth declares no `target`.
+- Each `Output` is one plain number of the row.
+- `compute(self)` reads the settings and the inputs as `self.<name>` and returns every output by name.
+- `fold(self, rows)` takes any set of rows, each a mapping holding every output by name.
+
+The metric is an op. It reads its inputs from the record entries of the same names and adds its outputs:
+
+```python
+metric = SmallObjectRecall()
+scored = metric({"predictions": detections, "target": annotated})
+scored["small_objects"], scored["small_found"]          # (2, 1)
+
+metric.fold([row_a, row_b, row_c])                      # {'small_object_recall': 0.6}
+metric.fold([row_a, row_c])                             # {'small_object_recall': 0.75}
+```
+
+A record that lacks an input, or carries it as another type, is refused in words. Entries under other names
+are read and written through `keys`: `SmallObjectRecall(keys={"predictions": "detections"})`.
+
+## Registering a metric, and choosing one
+
+**A project** registers its metric with the decorator above and lists the module under the
+`confluid.configurables` entry point of its `pyproject.toml`:
+
+```toml
+[project.entry-points."confluid.configurables"]
+myproject-metrics = "myproject.metrics"
+```
+
+**A workspace** writes no code. Its metric is a class of an installed package, under the workspace's own
+name and with its own settings, in a config:
+
+```yaml
+val_metrics:
+  tiny: !lazy:matrainer.torch.TorchRecordMetric
+    metric: !class:myproject.metrics.SmallObjectRecall {max_side: 16}
+```
+
+## Which metrics a model and a dataset allow
+
+What a metric reads is read off its inputs, so it is never written a second time:
+
+```python
+from matrainer.record_metrics import metric_needs, offered_metrics
+
+metric_needs(SmallObjectRecall)                 # MetricNeeds(output='Boxes', target='Boxes')
+
+offered_metrics(output="Boxes", target="Boxes")
+# [{'metric': 'SmallObjectRecall', 'class': 'myproject.metrics.SmallObjectRecall', 'task': 'detection',
+#   'output': 'Boxes', 'target': 'Boxes', 'gives': ['small_objects', 'small_found', 'small_missed'],
+#   'offered': True, 'why': ''}]
+
+offered_metrics(output="Boxes")                 # records without a truth
+# [... 'offered': False, 'why': "it compares with each record's Boxes truth, and the records carry none"]
+```
+
+- `output` is the item type of the model's output: the `type` of the `output` stage of its
+  [model package](model-packages.md).
+- `target` is the item type of the records' truth, as the dataset declares it; leave it out for none.
+- `task=` keeps the metrics registered for one task.
+- An input that is no item type (a plain array) reads `*`: it fits any type.
+
+`offered_metrics` lists what is registered. A metric is registered once its module is imported; to see every
+installed package's metrics, call `confluid.registry.load_configurables()` first.
+
+## Keeping the rows by record id
+
+recordstream's `Derive` op keeps what its inner ops write, by record id, in a `DerivedStore`. Two of them
+keep a metric's rows: the inner keeps the model's predictions, the outer the metric's numbers.
+
+```yaml
+store: !class:recordstream.storage.derived.DerivedStore
+  root: $RUN_DIR/derived
+
+ops:
+  - !class:recordstream.ops.derive.Derive
+    store: !ref:store
+    outputs: [small_objects, small_found, small_missed]
+    ops:
+      - !class:recordstream.ops.derive.Derive       # the predictions, kept once per model
+        store: !ref:store
+        outputs: [predictions]
+        files: [runs/package/weights/model.pt]
+        ops:
+          - !class:matrainer.model_package.ModelPackage {path: runs/package}
+      - !class:myproject.metrics.SmallObjectRecall {max_side: 32}
+```
+
+The records must carry their id (read the dataset through recordstream's `IdentifiedSource`).
+
+| what is run | the model runs | what happens |
+| --- | --- | --- |
+| the records, a first time | once per record | predictions and rows are kept |
+| the same records again | not at all | the rows are read |
+| the metric with another setting | not at all | new rows are kept beside the old; the predictions are read |
+| another model, or other weights | once per record | its predictions and its rows are kept beside the first model's |
+
+Each output is a table of its own, so an app sorts and filters its records on it:
+
+```python
+missed = store.table(rows.producer, "small_missed")     # `rows` is the outer Derive
+sorted(missed.ids(), key=missed.get, reverse=True)      # the records with the most missed objects first
+```
+
+The value over a slice is the fold of the rows of the records the slice keeps. No model runs:
+
+```python
+from matrainer.record_metrics import kept_rows
+
+metric.fold(kept_rows(store, rows.producer, metric, ["a", "c"]))     # {'small_object_recall': 0.75}
+```
+
+`kept_rows` reads a row back by the metric's own output names, whatever entry `keys` wrote each under, and
+names the record that has no kept row.
+
+## In a training loop (`matrainer.torch.TorchRecordMetric`, `matrainer[torch]`)
+
+`TorchRecordMetric` is a torchmetrics metric that holds a record metric. It goes wherever a torchmetrics
+metric goes: a `metrics:`, `val_metrics:` or `test_metrics:` slot, a `MetricCollection`.
+
+```yaml
+val_metrics:
+  map: !lazy:torchmetrics.detection.MeanAveragePrecision {iou_type: bbox}
+  small: !lazy:matrainer.torch.TorchRecordMetric
+    metric: !class:myproject.metrics.SmallObjectRecall {max_side: 32}
+```
+
+```python
+from torchmetrics import MetricCollection
+
+from matrainer.torch import TorchRecordMetric
+
+validation = MetricCollection({"small": TorchRecordMetric(metric=SmallObjectRecall())}).clone(prefix="val/")
+validation.update(predictions[:2], targets[:2])         # two batches: two records, then one
+validation.update(predictions[2:], targets[2:])
+validation.compute()                                    # {'val/small_object_recall': tensor(0.6000)}
+```
+
+- `update(preds, target)` reads a batch one record at a time: record `i` is `preds[i]` and `target[i]`,
+  whether a stacked tensor or a list of per-picture dicts holds them.
+- Tensors reach the metric as numpy arrays. Where an input is declared as an item type, the item is built
+  from what the loop handed: a mapping gives the item's fields of the same names (a detector's
+  `{boxes, scores, labels}` is a `Boxes`), any other value is the item's one value (a class id is a `Label`).
+- `compute()` is the metric's `fold` over every row since the last `reset()`. The names are the fold's own,
+  so a collection cloned with `prefix="val/"` reports `val/small_object_recall`. Two metrics in one collection
+  that give the same name are reported as `<their key>_<name>`.
+- Calling the metric on a batch answers for that batch and keeps its rows.
+- The value does not depend on the batch size: the rows are folded once, never averaged per batch.
+
+What it refuses, in words: an empty `metric`; a metric that reads an input a loop does not hand over (run
+that one over records); predictions and targets of different lengths; and an evaluation spread over several
+processes, because the rows are folded in one process.
+
+The other metrics of the slot are untouched: a torchmetrics object beside a record metric gives the value it
+gives alone.

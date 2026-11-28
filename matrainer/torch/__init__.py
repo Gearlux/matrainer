@@ -34,6 +34,7 @@ from matrainer.torch.loop import TorchLoopRunnable
 from matrainer.torch.metrics import (
     MetricPreset,
     MetricsSpec,
+    TorchRecordMetric,
     build_metric_collection,
     coerce_metric_value,
     scalar_metrics,
@@ -48,6 +49,7 @@ __all__ = [
     "MetricsSpec",
     "TorchLoopRunnable",
     "TorchModelFile",
+    "TorchRecordMetric",
     "TorchTrainerRunnable",
     "build_metric_collection",
     "coerce_metric_value",

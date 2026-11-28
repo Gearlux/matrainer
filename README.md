@@ -115,6 +115,7 @@ run, and list several trackers to log to all of them at once — see
 | build my project's runnable on the shared bases | [The trainer API](https://github.com/Gearlux/matrainer/blob/main/docs/trainer-api.md) |
 | name, average or report my metrics | [Metrics](https://github.com/Gearlux/matrainer/blob/main/docs/metrics.md) |
 | report a confusion matrix or a per-class vector | [Metrics](https://github.com/Gearlux/matrainer/blob/main/docs/metrics.md#reporting-a-metric-that-is-not-a-single-number) |
+| define my own metric, score it per record and over any slice | [Record metrics](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md) |
 | load a checkpoint, pick a device | [`matrainer.torch`](https://github.com/Gearlux/matrainer/blob/main/docs/torch.md) |
 | hand a trained model to another tool | [Model packages](https://github.com/Gearlux/matrainer/blob/main/docs/model-packages.md) |
 | give my project a `train`/`evaluate`/`predict` CLI | [Building a project CLI](https://github.com/Gearlux/matrainer/blob/main/docs/cli.md) |
@@ -130,6 +131,7 @@ run, and list several trackers to log to all of them at once — see
 | [The trainer API](https://github.com/Gearlux/matrainer/blob/main/docs/trainer-api.md) | the four layers, and the checkpoint policies each framework translates |
 | [Tracking a Lightning run](https://github.com/Gearlux/matrainer/blob/main/docs/lightning.md) | the three hookup styles and when to use each |
 | [Metrics](https://github.com/Gearlux/matrainer/blob/main/docs/metrics.md) | per-split slots, the metrics a loop cannot average, metric names, non-scalar reporting |
+| [Record metrics](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md) | a metric of your own: a row per record, a fold over rows, kept by record id, scored in a training loop |
 | [`matrainer.torch`](https://github.com/Gearlux/matrainer/blob/main/docs/torch.md) | checkpoint loading, `resolve_device`, the dump spellings |
 | [Model packages](https://github.com/Gearlux/matrainer/blob/main/docs/model-packages.md) | a model as a folder: graph, weights, class names |
 | [Building a project CLI](https://github.com/Gearlux/matrainer/blob/main/docs/cli.md) | the CLI factory and a project's frameworks table |
