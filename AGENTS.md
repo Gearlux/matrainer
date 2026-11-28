@@ -179,10 +179,19 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   MARKERS: never a built graph, a loaded weight or a `role:` key in the graph. A written field wins, field by
   field (`complete_stages`); a `frame`, the input's type and a tap's stage are never guessed; no single predict
   step = nothing read, never a refusal (`::TestTheStandardStagesAreReadOffThePredictStep`).
-- `ModelStage` reads a stage by running the package's OWN graph up to the stage's step (through
-  `load_package_graph`) — never a second copy of a preprocessing or a hook of its own; an entry inside the network is
-  the predict step's (`ModelPredict(taps=, raw=)`). `stage_space_id` hashes the stage's lineage as markers, the weights
-  by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step after the stage never changes it.
+- `ModelStage` reads a stage by running the package's OWN graph up to the stage's step — never a second copy of a
+  preprocessing or a hook of its own; an entry inside the network is the predict step's (`ModelPredict(taps=,
+  raw=)`). It builds and runs ONLY the steps the stage needs (`_steps_needed`: the steps its record comes from and
+  the steps a value is bound from): a `Subgraph` runs every step it holds, so never hand it the whole flow with
+  `result=` the stage's step — a stage before the network then ran the model for every record and read its
+  weights. The trimmed flow is built from the request of `package_request` (the loading rule, written once)
+  settled, never from a rule of its own. An `AnalysisModel` builds the graph ONCE (`load_package_graph`) and hands
+  it to every stage it reads; `stages()`, `space_id()` and `gradient_paths()` read the graph as written and build
+  nothing (`tests/test_model_stages.py::TestAStageRunsAndLoadsOnlyWhatItNeeds`).
+- `stage_space_id` hashes the markers of the steps that decide the stage's record — `_steps_needed`, the steps a
+  value is bound from included — the weights by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step
+  after the stage never changes it. Two different datas under one id is the one thing it must never give
+  (`::test_a_step_a_value_is_bound_from_is_part_of_the_space_id`).
 - `AnalysisModel.forward` / `internal_model` reach the network through the step's OWN op (`forward(batch, gradients=)`,
   `loaded_model()`, duck-typed: recordstream's `ModelPredict`) — never a second load of the weights or a hook of
   their own, and no torch import here. `forward` runs one step only (`from_` = the entry it reads, `to` = its raw

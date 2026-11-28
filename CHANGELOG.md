@@ -9,10 +9,14 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - **A model package declares stages** — `PackageModel(stages=)` writes the named points of its graph an analysis
   may read (`model_input`, `latent`, `feature_map`, `model_output`, `output`, or its own) into `package.yaml`.
-  `ModelStage(path, to)` takes a record to a stage by running the package's own graph up to that step;
-  `AnalysisModel(path)` does the same from Python (`stages()`, `transform(records, to=)`); `stage_space_id` names
-  the space a stage's data is in, equal for two packages exactly when the steps up to the stage, their settings and
-  their weights are (`matrainer.model_stages`).
+  `ModelStage(path, to)` takes a record to a stage by running the package's own graph up to that step — only the
+  steps the stage needs are built and run, so a stage before the network reads no weights;
+  `AnalysisModel(path)` does the same from Python (`stages()`, `transform(records, to=)`) and builds the graph
+  once for every stage it reads; `stage_space_id` names the space a stage's data is in, equal for two packages
+  exactly when the steps that decide the stage's record (the steps a value is bound from included), their
+  settings and their weights are, and is read without building anything (`matrainer.model_stages`).
+- `package_request(path, overrides)` — what `confluid.load` is given to load a package, for a reader that needs
+  its graph as written; `load_package_graph` loads the same request to objects (`matrainer.model_package`).
 - **The standard stages are read off the graph** — `PackageModel` writes `model_input`, `model_output` and
   `output` from the graph's predict step (the entries its `key`, `raw` and `output` name; `type` and `per` from
   its `kind`), so `stages:` holds only what the graph cannot say — a frame, a type, a stage inside the network —

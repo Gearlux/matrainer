@@ -1269,6 +1269,26 @@ A frame, the type of the network's input and a stage inside the network are neve
 single predict step on the lineage of the step it returns gives nothing, without a refusal. You may add what
 another kind of step says about its prediction (`_PREDICTIONS`); you may not build the graph to read a role.
 
+**Amendment (2026-11-28): a stage builds and runs only what it needs.** `ModelStage` handed the package's whole
+flow to a `Subgraph` with `result=` the stage's step, and a subgraph runs every step it holds: reading
+`model_input` ran the network and the postprocessing for every record and threw the answer away, and each stage
+an `AnalysisModel` read built its own copy of the graph, weights included. One walk now says which steps decide
+a step's record (`_steps_needed`: its `from:` step or the step before it, every `merge_from:` step, and every
+step a value is bound from); the reading op builds and runs those only, an `AnalysisModel` builds the graph
+once for all its stages, and the questions that need no object — `stages()`, `space_id()`, `gradient_paths()` —
+read the markers. The space id hashes the same steps, so a step a stage only binds a value from is part of it.
+
+```python
+ModelStage(path, to="model_input")(record)     # builds and runs the preprocessing steps: no weights, no forward
+model = AnalysisModel(path)
+model.gradient_paths(); model.space_id("latent")   # the graph as written: nothing built
+model.transform(record, to="latent"); model.forward(x)   # one built graph, the weights read once
+```
+
+The trimmed flow comes from the one request (`package_request`), settled by confluid and built by it, so the
+loading rule is still written once. You may not give the reading op the whole flow again, nor build the graph to
+answer a question the markers answer.
+
 ---
 
 ## 14. A resilient wrapper, not a resilient backend (2026-10-13)

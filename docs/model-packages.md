@@ -150,7 +150,10 @@ The entries inside the network come from the predict step. recordstream's `Model
 entry to the dotted path of a module inside the model, whose output is written under that entry — and `raw`, the
 entry the raw output is written under, as the graph above does.
 
-Reading a stage is running the package's own graph up to that step — the steps inference runs, and no others:
+Reading a stage is running the package's own graph up to that step — the steps inference runs, and no others.
+Only the steps the stage needs are built and run: the steps its record comes from, and the steps a value is
+bound from. A stage before the network therefore reads no weights and runs no model, and no stage runs a step
+that comes after it.
 
 ```yaml
 - !class:matrainer.model_stages.ModelStage
@@ -167,6 +170,10 @@ model.stages()["latent"].type                # 'Embedding'
 vectors = model.transform(records, to="latent")
 model.space_id("latent")                     # 'b41f0c…'
 ```
+
+An `AnalysisModel` builds the package's graph once, at the first stage it reads, and every stage it reads
+afterwards shares it: the weights are read once. Asking what the package holds — `stages()`, `space_id()`,
+`gradient_paths()` — builds nothing.
 
 ### The network step alone, with gradients
 
@@ -186,7 +193,8 @@ model.internal_model("model_output")          # the step's model as inference ru
   its taps. The prediction (`output`) is made from the raw output by a conversion that keeps no gradients, and is
   refused; so is a path with a preprocessing step in it. A refusal lists the paths the package has.
 - The batch is what the model itself takes — the stage's values stacked, or a list of pictures for a detector.
-- `gradient_paths()` is read from the graph and loads no weights. A network that gives its output without a
+- `gradient_paths()` is read off the graph as written (each step's `key`, `raw` and `taps`): it builds nothing
+  and reads no weights. A network that gives its output without a
   gradient graph (a compiled one) is refused when `forward` runs it; `gradients=False` runs it as a prediction does.
 - `internal_model(stage)` is the object `forward` and `transform` run for that stage, never a copy: built, its
   weights loaded, in eval mode, on the step's device. Hand it to an attribution library that asks for the module.
@@ -194,8 +202,9 @@ model.internal_model("model_output")          # the step's model as inference ru
 ### Which data may be compared: the space id
 
 `stage_space_id(path, stage, overrides)` names the *space* a stage's data is in. Two packages give the same id
-exactly when the steps on the stage's lineage, their settings and the content of the weights they load are the
-same. So:
+exactly when the steps that decide the stage's record — the steps it comes from and the steps a value is bound
+from — their settings and the content of the weights they load are the same. It is read off the graph as
+written, so asking for it builds nothing and reads no weights. So:
 
 - a step AFTER the stage does not change it — two packages that differ only in their postprocessing share the
   space of their `model_input` and `latent`;

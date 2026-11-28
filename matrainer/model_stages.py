@@ -24,6 +24,7 @@ import copy
 import hashlib
 import inspect
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union, get_args
 
@@ -38,7 +39,7 @@ from recordstream.flow.subgraph import Subgraph
 from recordstream.frames import RECORD_FRAME, frames_of, map_boxes
 from recordstream.items import Boxes, Record
 
-from matrainer.model_package import load_package_graph, read_package
+from matrainer.model_package import load_package_graph, package_request, read_package
 
 logger = get_logger(__name__)
 
@@ -182,6 +183,33 @@ def _source_step(steps: Sequence[FlowStep], place: int) -> Optional[str]:
     return steps[place].from_ or (steps[place - 1].name if place else None)
 
 
+#: Where the step's name ends in a ``bind:`` reference (``step``, ``step.attr``, ``step[key]``).
+_AFTER_THE_STEP = re.compile(r"[.\[]")
+
+
+def _steps_needed(steps: Sequence[FlowStep], result: str, binds: bool = True) -> Set[str]:
+    """The steps that decide the record step ``result`` gives, itself included.
+
+    A step's record comes from its ``from:`` step, else the step before it, and every ``merge_from:`` step
+    (recordstream's rule). With ``binds``, the steps a value is bound from count too (``bind: {param:
+    step[key]}``): none of their entries is in the record, and each of them decides it.
+    """
+    places = {step.name: place for place, step in enumerate(steps)}
+    needed: Set[str] = set()
+    pending = [result]
+    while pending:
+        name = pending.pop()
+        if name in needed:
+            continue
+        needed.add(name)
+        step = steps[places[name]]
+        source = _source_step(steps, places[name])
+        pending += ([source] if source else []) + list(step.merge_from)
+        if binds:
+            pending += [_AFTER_THE_STEP.split(reference, maxsplit=1)[0] for reference in step.bind.values()]
+    return needed
+
+
 def standard_stages(flow: Any, outputs: Any = "") -> Dict[str, Dict[str, Any]]:
     """The standard stages a graph's predict step gives, read off the graph as written.
 
@@ -219,14 +247,7 @@ def standard_stages(flow: Any, outputs: Any = "") -> Dict[str, Dict[str, Any]]:
         logger.debug(f"standard_stages: the graph cannot be parsed, so no stage is read off it ({refusal})")
         return {}
     places = {step.name: place for place, step in enumerate(steps)}
-    lineage: Set[str] = set()
-    pending = [result]
-    while pending:
-        name = pending.pop()
-        if name not in lineage:
-            lineage.add(name)
-            source = _source_step(steps, places[name])
-            pending += ([source] if source else []) + list(steps[places[name]].merge_from)
+    lineage = _steps_needed(steps, result, binds=False)  # the steps whose entries the returned record holds
     networks: List[Tuple[str, Fluid, Any]] = []  # the step, its op's marker, the op's class
     for step in steps:
         marker = step.op
@@ -317,9 +338,12 @@ def _plain(node: Any) -> Any:
 def stage_space_id(path: str, stage: str, overrides: Optional[Mapping[str, Any]] = None) -> str:
     """A name for the space the data of ``stage`` is in.
 
-    Two packages give the same id exactly when the steps on the stage's lineage, their settings and the
-    weights they load are the same — whatever comes AFTER the stage's step, and wherever the packages are.
-    Data of two stages may be compared, and kept under one name, only when their ids are equal.
+    Two packages give the same id exactly when the steps that decide the stage's record — the steps it comes
+    from and the steps a value is bound from — their settings and the weights they load are the same,
+    whatever comes AFTER the stage's step, and wherever the packages are. Data of two stages may be compared,
+    and kept under one name, only when their ids are equal.
+
+    The id is read off the graph as written: nothing is built and no weights are read, whatever the stage.
 
     Args:
         path: The package folder.
@@ -327,15 +351,33 @@ def stage_space_id(path: str, stage: str, overrides: Optional[Mapping[str, Any]]
         overrides: The overrides the package is run with; they are part of the id.
     """
     found = _stage(path, stage, "stage_space_id")
-    loaded = load_package_graph(path, overrides, owner="stage_space_id")
-    request = copy.deepcopy(loaded.request)
-    for slot, entry in (loaded.info.get("weights") or {}).items():
+    _, info, request = package_request(path, overrides, owner="stage_space_id")
+    for slot, entry in (info.get("weights") or {}).items():
         request[slot] = f"sha256:{entry.get('sha256')}"  # the file's content, not where this machine keeps it
-    document = confluid.load(request, until="document")
-    lineage = Subgraph(steps=loaded.document["flow"], result=found.step).lineage
-    steps = {name: _plain(document["flow"][name]) for name in lineage}
-    text = json.dumps({"steps": steps, "entry": found.entry}, sort_keys=True, default=str)
+    flow = confluid.load(request, until="document")["flow"]
+    steps, _ = parse_flow(flow, found.step, build=False)
+    hashed = {name: _plain(flow[name]) for name in _steps_needed(steps, found.step)}
+    text = json.dumps({"steps": hashed, "entry": found.entry}, sort_keys=True, default=str)
     return hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
+
+
+def _as_written(path: str, overrides: Optional[Mapping[str, Any]], owner: str) -> Dict[str, Any]:
+    """The package's graph as written — its weights in their slots, ``overrides`` last, every marker carrying its
+    final settings — with nothing built and no weights read (confluid's ``settled`` stage of the one request
+    :func:`~matrainer.model_package.package_request` makes)."""
+    _, _, request = package_request(path, overrides, owner=owner)
+    settled: Dict[str, Any] = confluid.load(request, until="settled")
+    return settled
+
+
+def _up_to(flow: Mapping[str, Any], step: str) -> Subgraph:
+    """The steps of ``flow`` that step ``step`` needs (:func:`_steps_needed`), as a subgraph returning its record.
+
+    A subgraph runs every step it holds, so the steps after ``step`` and the branches beside it are left out:
+    they would run for every record and their result be thrown away."""
+    steps, _ = parse_flow(flow, step, build=False)
+    needed = _steps_needed(steps, step)
+    return Subgraph(steps={name: value for name, value in flow.items() if name in needed}, result=step)
 
 
 @configurable(category="op", group="model")
@@ -343,7 +385,9 @@ class ModelStage:
     """Take a record to a stage of a model package: the package's graph, run up to the stage's step.
 
     The record that comes back is the package's own record at that step, so it holds the stage's entry and
-    everything the earlier steps wrote. The package is read on first use and again when a setting changes.
+    everything the earlier steps wrote. Only the steps the stage needs are built and run — the steps its record
+    comes from and the steps a value is bound from — so a stage before the network neither reads the weights
+    nor runs the model. The package is read on first use and again when a setting changes.
 
     Args:
         path: The package folder (``$VAR`` and ``~`` expanded).
@@ -369,16 +413,25 @@ class ModelStage:
         self._inner: Optional[Subgraph] = None
         self._stage: Optional[Stage] = None
         self._loaded_with: Optional[Tuple[str, str, Dict[str, Any]]] = None
+        # The package's flow already built, handed in by an AnalysisModel that reads several stages of it.
+        self._shared: Optional[Mapping[str, Any]] = None
 
     def _ready(self) -> Tuple[Subgraph, Stage]:
         wanted = (self.path, self.to, self.overrides)
         if self._inner is None or self._stage is None or self._loaded_with != wanted:
             stage = _stage(self.path, self.to, "ModelStage")
-            loaded = load_package_graph(self.path, self.overrides, owner="ModelStage")
-            self._inner = Subgraph(steps=loaded.document["flow"], result=stage.step)
+            flow = self._shared
+            if flow is None:
+                # Built here, and only the steps the stage needs: a step that is left out reads no weights.
+                written = _as_written(self.path, self.overrides, "ModelStage")
+                steps, _ = parse_flow(written["flow"], stage.step, build=False)
+                needed = _steps_needed(steps, stage.step)
+                kept = {name: value for name, value in written["flow"].items() if name in needed}
+                flow = confluid.load({**written, "flow": kept})["flow"]
+            self._inner = _up_to(flow, stage.step)
             self._stage = stage
             self._loaded_with = (self.path, self.to, copy.deepcopy(self.overrides))
-            logger.debug(f"ModelStage: loaded {loaded.root} up to {stage.step!r} ({self.to})")
+            logger.debug(f"ModelStage: loaded {self.path} up to {stage.step!r} ({self.to})")
         return self._inner, self._stage
 
     @property
@@ -412,6 +465,7 @@ class ModelStage:
         state["_inner"] = None
         state["_stage"] = None
         state["_loaded_with"] = None
+        state["_shared"] = None
         return state
 
 
@@ -433,6 +487,20 @@ class AnalysisModel:
         self.path = path
         self.overrides: Dict[str, Any] = dict(overrides) if overrides else {}
         self._ops: Dict[str, ModelStage] = {}
+        self._settled: Optional[Dict[str, Any]] = None
+        self._built: Optional[Mapping[str, Any]] = None
+
+    def _written(self) -> Dict[str, Any]:
+        """The package's graph as written, read once: every marker with its final settings, nothing built."""
+        if self._settled is None:
+            self._settled = _as_written(self.path, self.overrides, "AnalysisModel")
+        return self._settled
+
+    def _flow(self) -> Mapping[str, Any]:
+        """The package's graph built ONCE for every stage this model reads, so its weights are read once."""
+        if self._built is None:
+            self._built = load_package_graph(self.path, self.overrides, owner="AnalysisModel").document["flow"]
+        return self._built
 
     def stages(self) -> Dict[str, Stage]:
         """The stages the package declares, by name."""
@@ -444,7 +512,9 @@ class AnalysisModel:
 
     def _op(self, to: str) -> ModelStage:
         if to not in self._ops:
-            self._ops[to] = ModelStage(path=self.path, to=to, overrides=self.overrides)
+            op = ModelStage(path=self.path, to=to, overrides=self.overrides)
+            op._shared = self._flow()
+            self._ops[to] = op
         return self._ops[to]
 
     def transform(self, records: Union[Record, Sequence[Record]], to: str = OUTPUT_STAGE) -> Any:
@@ -486,21 +556,26 @@ class AnalysisModel:
         """Every ``(from, to)`` pair of stages :meth:`forward` runs: ``from`` is what a network step reads,
         ``to`` what that step's model gives — its raw output or a tapped module's.
 
-        The pairs are read from the graph; no weights are loaded. Whether the network itself keeps gradients
-        (a compiled one does not) shows when :meth:`forward` runs it, which refuses if it kept none.
+        The pairs are read off the graph as written — each step's ``key``, ``raw`` and ``taps`` settings: nothing
+        is built and no weights are read. Whether the network itself keeps gradients (a compiled one does not)
+        shows when :meth:`forward` runs it, which refuses if it kept none.
         """
         stages = self.stages()
         if not stages:
             return []
         paths: List[Tuple[str, str]] = []
-        steps = {step.name: step.op for step in self._op(OUTPUT_STAGE)._ready()[0].flow_steps}
+        steps, _ = parse_flow(self._written()["flow"], build=False)
+        markers = {step.name: step.op for step in steps}
         for to, stage in stages.items():
-            op = steps.get(stage.step)
-            if not callable(getattr(op, "forward", None)):
+            marker = markers.get(stage.step)
+            cls = resolve_class(marker.target) if isinstance(marker, Fluid) else None
+            if not isinstance(marker, Fluid) or not callable(getattr(cls, "forward", None)):
                 continue
-            if stage.entry != getattr(op, "raw", "") and stage.entry not in (getattr(op, "taps", None) or {}):
+            taps = marker.kwargs.get("taps")
+            if stage.entry != _setting(marker, cls, "raw") and stage.entry not in (taps or {}):
                 continue
-            paths.extend((start, to) for start, read in stages.items() if read.entry == getattr(op, "key", None))
+            key = _setting(marker, cls, "key")
+            paths.extend((start, to) for start, read in stages.items() if read.entry == key)
         return paths
 
     def internal_model(self, stage: str = OUTPUT_STAGE) -> Any:

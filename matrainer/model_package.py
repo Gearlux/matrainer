@@ -78,6 +78,7 @@ __all__ = [
     "PackageFiles",
     "PackageModel",
     "load_package_graph",
+    "package_request",
     "read_package",
 ]
 
@@ -133,6 +134,50 @@ class LoadedPackage(NamedTuple):
     result: str  # the one step the package returns
 
 
+def package_request(
+    path: str, overrides: Optional[Mapping[str, Any]] = None, *, owner: str = "package_request"
+) -> Tuple[Path, Dict[str, Any], Dict[str, Any]]:
+    """What ``confluid.load`` is given to load the package at ``path`` — nothing is loaded here.
+
+    The loading rule itself, written once: the entry graph included, each weights slot filled with its
+    file's absolute path, the caller's ``overrides`` last. :func:`load_package_graph` loads it to objects; a
+    reader that needs the graph as written (its markers, nothing built) loads the same request to an earlier
+    stage (``confluid.load(request, until=\"settled\")``).
+
+    Args:
+        path: The package folder (``$VAR`` and ``~`` expanded).
+        overrides: Dotted keys into the package's graph and their values, applied after it and its weight slots.
+        owner: Who asks, as a refusal names it.
+
+    Returns:
+        ``(root, info, request)`` — the package folder, its package file, the document to load.
+
+    Raises:
+        ValueError: ``path`` is blank, names no package, or a package of another format.
+
+    Example::
+
+        root, info, request = package_request("runs/a/package")
+        confluid.load(request, until="settled")["flow"]     # every step as written, nothing built
+    """
+    if not path:
+        raise ValueError(f"{owner}: 'path' is blank — name the package folder")
+    try:
+        info = read_package(path)
+    except ValueError as refusal:
+        raise ValueError(f"{owner}: {refusal}") from refusal
+    root = _absolute(_expand(path))
+    if info.get("format") != PACKAGE_FORMAT:
+        raise ValueError(
+            f"{owner}: {root} is a package of format {info.get('format')}, this matrainer reads format {PACKAGE_FORMAT}"
+        )
+    request: Dict[str, Any] = {"include": [str(_absolute(root / info["graph"]))]}
+    for slot, entry in (info.get("weights") or {}).items():
+        request[slot] = str(_absolute(root / entry["path"]))
+    request.update(copy.deepcopy(dict(overrides or {})))
+    return root, info, request
+
+
 def load_package_graph(
     path: str, overrides: Optional[Mapping[str, Any]] = None, *, owner: str = "load_package_graph"
 ) -> LoadedPackage:
@@ -155,21 +200,7 @@ def load_package_graph(
         loaded = load_package_graph("runs/a/package", {"flow.detect.op.device": "mps"})
         Subgraph(steps=loaded.document["flow"], result=loaded.result)(record)
     """
-    if not path:
-        raise ValueError(f"{owner}: 'path' is blank — name the package folder")
-    try:
-        info = read_package(path)
-    except ValueError as refusal:
-        raise ValueError(f"{owner}: {refusal}") from refusal
-    root = _absolute(_expand(path))
-    if info.get("format") != PACKAGE_FORMAT:
-        raise ValueError(
-            f"{owner}: {root} is a package of format {info.get('format')}, this matrainer reads format {PACKAGE_FORMAT}"
-        )
-    request: Dict[str, Any] = {"include": [str(_absolute(root / info["graph"]))]}
-    for slot, entry in (info.get("weights") or {}).items():
-        request[slot] = str(_absolute(root / entry["path"]))
-    request.update(copy.deepcopy(dict(overrides or {})))
+    root, info, request = package_request(path, overrides, owner=owner)
     document = confluid.load(copy.deepcopy(request))
     outputs = document.get("outputs") or ""
     if isinstance(outputs, (list, tuple)):

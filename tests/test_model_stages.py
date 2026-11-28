@@ -7,7 +7,7 @@ stage returns says which steps ran. The second runs a real two-layer network thr
 
 import pickle
 from pathlib import Path
-from typing import Any, Dict, get_args
+from typing import Any, Dict, Iterator, List, get_args
 
 import numpy as np
 import pytest
@@ -490,6 +490,150 @@ class TestTheStandardStagesAreReadOffThePredictStep:
         with pytest.raises(ValueError, match="stage 'latent' names the step ''"):
             self._written(source, tmp_path / "pkg", stages={"latent": {"type": "Embedding"}})
         assert not (tmp_path / "pkg").exists()
+
+
+class _Ran:
+    """A step that notes it ran."""
+
+    names: List[str] = []
+
+    def __init__(self, name: str = "") -> None:
+        self.name = name
+
+    def __call__(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        type(self).names.append(self.name)
+        return {**record, self.name: 1}
+
+
+class _Counted:
+    """A model that counts how often its weights are read — once per instance, as a checkpointed wrapper reads
+    them — and how often it is run."""
+
+    loads = 0
+    forwards = 0
+
+    def __init__(self, checkpoint_path: str = "") -> None:
+        self.checkpoint_path = checkpoint_path
+        self._read = False
+
+    def solidify(self) -> None:
+        if not self._read:
+            self._read = True
+            type(self).loads += 1
+
+    def __call__(self, batch: Any) -> Any:
+        type(self).forwards += 1
+        return np.asarray(batch, dtype=float)
+
+
+_COUNTED_GRAPH = """\
+flow:
+  pre:
+    op: !class:tests.test_model_stages._Ran {name: pre}
+  net:
+    op: !class:recordstream.ops.predict.ModelPredict
+      model: !class:tests.test_model_stages._Counted {checkpoint_path: ""}
+      key: image
+      output: predictions
+      raw: logits
+    from: pre
+  post:
+    op: !class:tests.test_model_stages._Ran {name: post}
+    from: net
+outputs: post
+"""
+
+# `post` reads the record of `pre` and takes its value from `side`; `unused` feeds nothing.
+_BOUND_GRAPH = """\
+flow:
+  pre:
+    op: !class:tests.test_model_stages._Ran {name: pre}
+  side:
+    op: !class:recordstream.ops.structure.PutField {key: x, value: 5}
+    from: pre
+  unused:
+    op: !class:tests.test_model_stages._Ran {name: unused}
+    from: pre
+  post:
+    op: !class:recordstream.ops.structure.PutField {key: out}
+    from: pre
+    bind: {value: "side[x]"}
+outputs: post
+"""
+
+
+class TestAStageRunsAndLoadsOnlyWhatItNeeds:
+    @pytest.fixture(autouse=True)
+    def counted(self) -> Iterator[None]:
+        _Ran.names, _Counted.loads, _Counted.forwards = [], 0, 0
+        yield
+        _Ran.names, _Counted.loads, _Counted.forwards = [], 0, 0
+
+    def _package(self, source: Path, out: Path, graph: str = _COUNTED_GRAPH, stages: Any = None) -> str:
+        return PackageModel(graph=str(_write(source, graph)), output_dir=str(out), stages=stages).run()
+
+    def _record(self) -> Dict[str, Any]:
+        return {"image": np.array([0.2, 0.8])}
+
+    def test_a_stage_before_the_network_neither_loads_nor_runs_it(self, source: Path, tmp_path: Path) -> None:
+        out = ModelStage(path=self._package(source, tmp_path / "pkg"), to="model_input")(self._record())
+        assert out is not None and sorted(out) == ["image", "pre"]
+        assert _Ran.names == ["pre"] and (_Counted.loads, _Counted.forwards) == (0, 0)
+
+    def test_a_stage_at_the_network_runs_no_step_after_it(self, source: Path, tmp_path: Path) -> None:
+        out = ModelStage(path=self._package(source, tmp_path / "pkg"), to="model_output")(self._record())
+        assert out is not None and sorted(out) == ["image", "logits", "pre", "predictions", "score"]
+        assert _Ran.names == ["pre"] and (_Counted.loads, _Counted.forwards) == (1, 1)
+
+    def test_the_last_stage_runs_every_step(self, source: Path, tmp_path: Path) -> None:
+        op = ModelStage(path=self._package(source, tmp_path / "pkg"), to="output")
+        for _ in range(2):
+            out = op(self._record())
+            assert out is not None and out["predictions"].value == 1 and "post" in out
+        assert _Ran.names == ["pre", "post", "pre", "post"] and (_Counted.loads, _Counted.forwards) == (1, 2)
+
+    def test_a_step_a_value_is_bound_from_runs_and_a_step_that_feeds_nothing_does_not(
+        self, source: Path, tmp_path: Path
+    ) -> None:
+        stages = {"output": {"step": "post", "entry": "out"}}
+        path = self._package(source, tmp_path / "pkg", _BOUND_GRAPH, stages)
+        out = ModelStage(path=path, to="output")({})
+        # `side` ran: `post` wrote the value it was handed from there. Its own entry is not in the record.
+        assert out is not None and out["out"].value.value == 5 and "x" not in out
+        assert _Ran.names == ["pre"]
+
+    def test_an_analysis_model_reads_the_weights_once_for_every_stage_it_reads(
+        self, source: Path, tmp_path: Path
+    ) -> None:
+        model = AnalysisModel(self._package(source, tmp_path / "pkg"))
+        assert model.gradient_paths() == [("model_input", "model_output")]
+        assert model.space_id("model_output") != model.space_id("model_input")
+        assert list(model.stages()) == ["model_input", "model_output", "output"]
+        assert (_Counted.loads, _Counted.forwards) == (0, 0)  # asking what the graph holds builds nothing
+
+        model.transform(self._record(), to="model_input")
+        assert _Counted.forwards == 0
+        logits = model.transform(self._record(), to="model_output")
+        assert model.transform(self._record()).value == int(np.argmax(logits))
+        assert np.allclose(model.forward(np.array([[0.2, 0.8]]), gradients=False), [[0.2, 0.8]])
+        inner = model.internal_model("model_output")
+        assert isinstance(inner, _Counted) and inner is model.internal_model("model_output")
+        assert (_Counted.loads, _Counted.forwards) == (1, 3)
+
+    def test_a_space_id_is_read_without_building_the_graph(self, source: Path, tmp_path: Path) -> None:
+        path = self._package(source, tmp_path / "pkg")
+        ids = {stage: stage_space_id(path, stage) for stage in ("model_input", "model_output", "output")}
+        assert len(set(ids.values())) == 3 and ModelStage(path=path, to="output").space_id == ids["output"]
+        assert stage_space_id(path, "model_input", {"flow.post.op.name": "later"}) == ids["model_input"]
+        assert stage_space_id(path, "model_input", {"flow.pre.op.name": "other"}) != ids["model_input"]
+        assert (_Counted.loads, _Ran.names) == (0, [])
+
+    def test_a_step_a_value_is_bound_from_is_part_of_the_space_id(self, source: Path, tmp_path: Path) -> None:
+        stages = {"output": {"step": "post", "entry": "out"}}
+        path = self._package(source, tmp_path / "pkg", _BOUND_GRAPH, stages)
+        plain = stage_space_id(path, "output")
+        assert stage_space_id(path, "output", {"flow.side.op.value": 6}) != plain  # the stage's data is another
+        assert stage_space_id(path, "output", {"flow.unused.op.name": "other"}) == plain
 
 
 class TestPoolBoxesGivesEachBoxAVector:
