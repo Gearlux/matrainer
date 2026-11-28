@@ -177,6 +177,11 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   `load_package_graph`) — never a second copy of a preprocessing or a hook of its own; an entry inside the network is
   the predict step's (`ModelPredict(taps=, raw=)`). `stage_space_id` hashes the stage's lineage as markers, the weights
   by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step after the stage never changes it.
+- `AnalysisModel.forward` / `internal_model` reach the network through the step's OWN op (`forward(batch, gradients=)`,
+  `loaded_model()`, duck-typed: recordstream's `ModelPredict`) — never a second load of the weights or a hook of
+  their own, and no torch import here. `forward` runs one step only (`from_` = the entry it reads, `to` = its raw
+  output or a tap) and refuses a result without a gradient graph when gradients were asked
+  (`tests/test_model_stages.py::TestTheNetworkStepAlone`).
 - `PoolBoxes` pools a `[C, H, W]` feature map over boxes taken into the network's frame by the record's `frames`
   (recordstream); with no mapping it accepts only boxes whose canvas fits the map and refuses otherwise, never
   assuming a stretch. numpy only.

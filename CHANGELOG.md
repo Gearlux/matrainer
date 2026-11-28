@@ -13,6 +13,10 @@ All notable changes to this project are documented here. The format follows
   `AnalysisModel(path)` does the same from Python (`stages()`, `transform(records, to=)`); `stage_space_id` names
   the space a stage's data is in, equal for two packages exactly when the steps up to the stage, their settings and
   their weights are (`matrainer.model_stages`).
+- **The network step alone, with gradients** — `AnalysisModel.forward(x, from_=, to=)` runs a package's network step
+  on a batch and returns the model's own tensors for a stage it gives (its raw output or a tap), graph kept, so the
+  result can be differentiated with respect to the batch; `gradient_paths()` lists the `(from, to)` pairs it runs,
+  and `internal_model(stage)` is the step's model as inference runs it.
 - **`PoolBoxes`** — one feature vector per box, a feature-map stage pooled over the cells each box covers; boxes
   stated on the stored picture are taken into the network's frame by the record's frame mappings.
 

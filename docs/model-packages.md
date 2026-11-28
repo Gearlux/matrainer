@@ -136,6 +136,29 @@ vectors = model.transform(records, to="latent")
 model.space_id("latent")                     # 'b41f0c…'
 ```
 
+### The network step alone, with gradients
+
+`transform` gives a stage as arrays, for looking at. An attribution (a saliency map, Integrated Gradients) needs
+the network itself: a forward whose result can be differentiated with respect to its input.
+
+```python
+model.gradient_paths()                        # [('model_input', 'latent'), ('model_input', 'model_output')]
+x = torch.stack([model.transform(r, to="model_input") for r in records]).requires_grad_()
+logits = model.forward(x)                     # from_="model_input", to="model_output"; the model's own tensors
+logits[:, 1].sum().backward()                 # x.grad: what moved class 1
+model.forward(x, to="latent")                 # a tapped module's output, graph kept
+model.internal_model("model_output")          # the step's model as inference runs it (a torch nn.Module)
+```
+
+- `forward` runs ONE step: `from_` must be the entry that step reads, and `to` its model's raw output or one of
+  its taps. The prediction (`output`) is made from the raw output by a conversion that keeps no gradients, and is
+  refused; so is a path with a preprocessing step in it. A refusal lists the paths the package has.
+- The batch is what the model itself takes — the stage's values stacked, or a list of pictures for a detector.
+- `gradient_paths()` is read from the graph and loads no weights. A network that gives its output without a
+  gradient graph (a compiled one) is refused when `forward` runs it; `gradients=False` runs it as a prediction does.
+- `internal_model(stage)` is the object `forward` and `transform` run for that stage, never a copy: built, its
+  weights loaded, in eval mode, on the step's device. Hand it to an attribution library that asks for the module.
+
 ### Which data may be compared: the space id
 
 `stage_space_id(path, stage, overrides)` names the *space* a stage's data is in. Two packages give the same id

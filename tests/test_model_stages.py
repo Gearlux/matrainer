@@ -242,6 +242,85 @@ class TestStagesOfARealNetwork:
         assert model.space_id("latent") == stage_space_id(path, "latent", {"flow.network.op.device": "mps"})
 
 
+_NETWORK_STAGES: Dict[str, Dict[str, Any]] = {
+    "model_input": {"step": "prepare", "entry": "model_input", "type": "Image", "frame": "model"},
+    "latent": {"step": "network", "entry": "latent", "type": "Embedding"},
+    "model_output": {"step": "network", "entry": "logits", "type": "Logits"},
+    "output": {"step": "network", "entry": "predictions", "type": "Label"},
+}
+
+
+class TestTheNetworkStepAlone:
+    def _model(self, source: Path, tmp_path: Path, stages: Any = None) -> AnalysisModel:
+        path = PackageModel(
+            graph=str(_write(source, _TORCH_GRAPH)),
+            weights={"flow.network.op.model.checkpoint_path": str(source / "best.pth")},
+            output_dir=str(tmp_path / "pkg"),
+            stages=stages or _NETWORK_STAGES,
+        ).run()
+        return AnalysisModel(path)
+
+    def test_the_paths_are_read_from_the_graph(self, source: Path, tmp_path: Path) -> None:
+        model = self._model(source, tmp_path)
+        assert model.gradient_paths() == [("model_input", "latent"), ("model_input", "model_output")]
+
+    def test_a_forward_can_be_differentiated_with_respect_to_its_batch(self, source: Path, tmp_path: Path) -> None:
+        torch = pytest.importorskip("torch")
+        model = self._model(source, tmp_path)
+        batch = torch.ones((2, 2, 3), requires_grad=True)
+
+        logits = model.forward(batch)
+        assert logits.shape == (2, 2) and logits.grad_fn is not None
+        logits[:, 1].sum().backward()
+        assert batch.grad is not None and batch.grad.shape == batch.shape and float(batch.grad.abs().sum()) > 0
+
+        latent = model.forward(batch, to="latent")
+        assert latent.shape == (2, 4) and latent.grad_fn is not None
+        assert model.forward(batch, gradients=False).grad_fn is None
+
+    def test_it_gives_what_reading_the_stage_gives(self, source: Path, tmp_path: Path) -> None:
+        torch = pytest.importorskip("torch")
+        model = self._model(source, tmp_path)
+        record = {"image": torch.full((2, 3), 1.0)}
+        batch = torch.stack([model.transform(record, to="model_input")])
+        assert np.allclose(model.forward(batch)[0].detach().numpy(), model.transform(record, to="model_output"))
+        assert np.allclose(model.forward(batch, to="latent")[0].detach().numpy(), model.transform(record, to="latent"))
+
+    def test_the_internal_model_is_the_one_the_stage_runs(self, source: Path, tmp_path: Path) -> None:
+        pytest.importorskip("torch")
+        model = self._model(source, tmp_path)
+        inner = model.internal_model("model_output")
+        assert isinstance(inner, _Net) and inner._net is not None  # built, not the bare wrapper
+        assert model.internal_model("model_output") is inner
+
+    def test_a_path_that_is_more_than_the_network_is_refused_naming_the_ones_there_are(
+        self, source: Path, tmp_path: Path
+    ) -> None:
+        torch = pytest.importorskip("torch")
+        model = self._model(source, tmp_path)
+        batch = torch.ones((1, 2, 3))
+        with pytest.raises(ValueError, match="keeps no gradients.*'model_input', 'latent'"):
+            model.forward(batch, to="output")
+        with pytest.raises(ValueError, match="more than the network between them"):
+            model.forward(batch, from_="latent", to="model_output")
+        with pytest.raises(ValueError, match="holds no network"):
+            model.internal_model("model_input")
+        with pytest.raises(ValueError, match="declares no stage 'nowhere'"):
+            model.forward(batch, to="nowhere")
+
+    def test_a_network_that_keeps_no_graph_is_refused_when_gradients_are_asked(
+        self, source: Path, tmp_path: Path
+    ) -> None:
+        torch = pytest.importorskip("torch")
+        model = self._model(source, tmp_path)
+        inner = model.internal_model("model_output")
+        for parameter in inner._net.parameters():
+            parameter.requires_grad_(False)
+        with pytest.raises(ValueError, match="without a gradient graph"):
+            model.forward(torch.ones((1, 2, 3)))
+        assert model.forward(torch.ones((1, 2, 3)), gradients=False).shape == (1, 2)
+
+
 def _write(source: Path, graph: str) -> Path:
     (source / "model.yaml").write_text(graph)
     return source / "model.yaml"

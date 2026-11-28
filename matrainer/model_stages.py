@@ -22,7 +22,7 @@ import copy
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Tuple, Union, get_args
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union, get_args
 
 import confluid
 import numpy as np
@@ -321,6 +321,110 @@ class AnalysisModel:
         if isinstance(records, Mapping):
             return one(dict(records))
         return [one(record) for record in records]
+
+    def _network(self, to: str, owner: str) -> Tuple[Any, Stage]:
+        """The op of the step that writes stage ``to``, when it is a network step: one that gives its model
+        (``loaded_model``) and runs it on a batch (``forward``), as recordstream's ``ModelPredict`` does."""
+        inner, stage = self._op(to)._ready()
+        op = next((step.op for step in inner.flow_steps if step.name == stage.step), None)
+        if not callable(getattr(op, "forward", None)) or not callable(getattr(op, "loaded_model", None)):
+            raise ValueError(
+                f"{owner}: stage {to!r} of {self.path} is written by step {stage.step!r}, a "
+                f"{type(op).__name__}, which holds no network — only a network step (ModelPredict) has one. "
+                f"The network's stages here: {self._network_stages() or 'none'}"
+            )
+        return op, stage
+
+    def _network_stages(self) -> List[str]:
+        """The stages a network step writes from inside its model: its raw output and its taps."""
+        return sorted({to for _, to in self.gradient_paths()})
+
+    def gradient_paths(self) -> List[Tuple[str, str]]:
+        """Every ``(from, to)`` pair of stages :meth:`forward` runs: ``from`` is what a network step reads,
+        ``to`` what that step's model gives — its raw output or a tapped module's.
+
+        The pairs are read from the graph; no weights are loaded. Whether the network itself keeps gradients
+        (a compiled one does not) shows when :meth:`forward` runs it, which refuses if it kept none.
+        """
+        stages = self.stages()
+        if not stages:
+            return []
+        paths: List[Tuple[str, str]] = []
+        steps = {step.name: step.op for step in self._op(OUTPUT_STAGE)._ready()[0].flow_steps}
+        for to, stage in stages.items():
+            op = steps.get(stage.step)
+            if not callable(getattr(op, "forward", None)):
+                continue
+            if stage.entry != getattr(op, "raw", "") and stage.entry not in (getattr(op, "taps", None) or {}):
+                continue
+            paths.extend((start, to) for start, read in stages.items() if read.entry == getattr(op, "key", None))
+        return paths
+
+    def internal_model(self, stage: str = OUTPUT_STAGE) -> Any:
+        """The model of the step that writes ``stage``, as inference runs it: built, its weights loaded, in eval
+        mode, on the step's device. For a torch package it is the ``nn.Module`` — what an attribution library
+        asks for. It is the object :meth:`forward` and :meth:`transform` run for that stage, never a copy.
+
+        Args:
+            stage: A stage the network step writes (``output``, ``model_output``, ``latent``, …).
+        """
+        return self._network(stage, "AnalysisModel.internal_model")[0].loaded_model()
+
+    def forward(self, x: Any, from_: str = "model_input", to: str = "model_output", gradients: bool = True) -> Any:
+        """The network step alone: a batch at stage ``from_`` in, the model's tensors at stage ``to`` out.
+
+        Nothing is converted on the way in or out, so with ``gradients`` the result may be differentiated with
+        respect to ``x`` — what a saliency map or Integrated Gradients needs. The batch is what the model
+        itself takes: the stage's value for several records stacked (a list of tensors for a detector).
+
+        Args:
+            x: The batch at ``from_``, in the model's own form.
+            from_: The stage the network step reads.
+            to: A stage the step's model gives: its raw output (``model_output``) or a tapped module's
+                (``latent``, ``feature_map``). The prediction (``output``) is made from the raw output by a
+                conversion that keeps no gradients, and is refused.
+            gradients: Keep the forward's graph. Off runs it as a prediction does.
+
+        Example::
+
+            x = torch.stack([model.transform(r, to="model_input") for r in records]).requires_grad_()
+            logits = model.forward(x)
+            logits[:, 1].sum().backward()       # x.grad: what moved class 1
+        """
+        owner = "AnalysisModel.forward"
+        op, stage = self._network(to, owner)
+        read = _stage(self.path, from_, owner)
+        if read.entry != getattr(op, "key", None):
+            raise ValueError(
+                f"{owner}: step {stage.step!r} reads its batch from the entry {getattr(op, 'key', None)!r}, and "
+                f"stage {from_!r} is the entry {read.entry!r} — there is more than the network between "
+                f"them. The paths this package has: {self.gradient_paths() or 'none'}"
+            )
+        taps = getattr(op, "taps", None) or {}
+        if stage.entry != getattr(op, "raw", "") and stage.entry not in taps:
+            raise ValueError(
+                f"{owner}: stage {to!r} is the entry {stage.entry!r}, which step {stage.step!r} makes from its "
+                f"model's output by a conversion that keeps no gradients. The paths this package has: "
+                f"{self.gradient_paths() or 'none'}"
+            )
+        out, tapped = op.forward(x, gradients=gradients)
+        result = tapped[stage.entry] if stage.entry in taps else out
+        if gradients and not _keeps_gradients(result):
+            raise ValueError(
+                f"{owner}: the network of step {stage.step!r} ({type(op.loaded_model()).__name__}) gave stage "
+                f"{to!r} without a gradient graph — it is not a torch network that can be differentiated. Pass "
+                "gradients=False to run it as a prediction does."
+            )
+        return result
+
+
+def _keeps_gradients(value: Any) -> bool:
+    """Whether ``value`` — a tensor, or a mapping or sequence of them — came with a gradient graph."""
+    if isinstance(value, Mapping):
+        return any(_keeps_gradients(one) for one in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_keeps_gradients(one) for one in value)
+    return getattr(value, "grad_fn", None) is not None
 
 
 #: How the cells a box covers become one vector.
