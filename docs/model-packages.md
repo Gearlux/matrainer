@@ -186,7 +186,7 @@ x = torch.stack([model.transform(r, to="model_input") for r in records]).require
 logits = model.forward(x)                     # from_="model_input", to="model_output"; the model's own tensors
 logits[:, 1].sum().backward()                 # x.grad: what moved class 1
 model.forward(x, to="latent")                 # a tapped module's output, graph kept
-model.internal_model("model_output")          # the step's model as inference runs it (a torch nn.Module)
+model.internal_model()                        # the network step's model as inference runs it (a torch nn.Module)
 ```
 
 - `forward` runs ONE step: `from_` must be the entry that step reads, and `to` its model's raw output or one of
@@ -196,8 +196,10 @@ model.internal_model("model_output")          # the step's model as inference ru
 - `gradient_paths()` is read off the graph as written (each step's `key`, `raw` and `taps`): it builds nothing
   and reads no weights. A network that gives its output without a
   gradient graph (a compiled one) is refused when `forward` runs it; `gradients=False` runs it as a prediction does.
-- `internal_model(stage)` is the object `forward` and `transform` run for that stage, never a copy: built, its
-  weights loaded, in eval mode, on the step's device. Hand it to an attribution library that asks for the module.
+- `internal_model()` is the model of the network step — the object `forward` and `transform` run, never a copy:
+  built, its weights loaded, in eval mode, on the step's device. Hand it to an attribution library that asks for
+  the module. It is the network step's wherever the output is written (a step after the network may hold it); a
+  package with several network steps names a stage the wanted step writes, `internal_model("latent")`.
 
 ### Which data may be compared: the space id
 
@@ -207,7 +209,9 @@ from — their settings and the content of the weights they load are the same. I
 written, so asking for it builds nothing and reads no weights. So:
 
 - a step AFTER the stage does not change it — two packages that differ only in their postprocessing share the
-  space of their `model_input` and `latent`;
+  space of their `model_input` and `latent`. So a setting that only shapes the prediction belongs in a step after
+  the network: a detector's score cut as recordstream's `CutScores` step, not as a setting of the model, which
+  would be part of the id of everything the network step writes;
 - another weights file changes the id of every stage at or after the step that loads it, and of none before;
 - where the package folder is does not matter;
 - a setting that only says where or how fast a step runs (`device`, `batch_size`, `workers`) is left out.

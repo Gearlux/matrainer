@@ -294,6 +294,42 @@ class TestTheNetworkStepAlone:
         assert isinstance(inner, _Net) and inner._net is not None  # built, not the bare wrapper
         assert model.internal_model("model_output") is inner
 
+    def test_without_a_stage_the_internal_model_is_the_network_steps(self, source: Path, tmp_path: Path) -> None:
+        pytest.importorskip("torch")
+        model = self._model(source, tmp_path)
+        assert model.internal_model() is model.internal_model("model_output")
+
+        # A step after the network holds the output: the network step is still the one whose model is given.
+        later = PackageModel(
+            graph=str(_write(source, _TORCH_GRAPH.replace("outputs: network\n", _FINISH_STEP))),
+            output_dir=str(tmp_path / "later"),
+        ).run()
+        split = AnalysisModel(later)
+        assert split.stages()["output"].step == "finish"
+        inner = split.internal_model()
+        assert isinstance(inner, _Net) and inner is split.internal_model("model_output")
+        with pytest.raises(
+            ValueError, match="stage 'output' .* is written by step 'finish', .* which holds no network"
+        ):
+            split.internal_model("output")
+
+    def test_a_package_without_one_network_step_has_no_internal_model(self, source: Path, tmp_path: Path) -> None:
+        plain = AnalysisModel(_package(source, tmp_path / "plain"))
+        with pytest.raises(
+            ValueError, match=r"has no network step on the way to its output \(its steps there: \['pre'"
+        ):
+            plain.internal_model()
+
+        two = PackageModel(
+            graph=str(_write(source, _TORCH_GRAPH.replace("outputs: network\n", _SECOND_PREDICT_STEP))),
+            output_dir=str(tmp_path / "two"),
+            stages={"output": {"step": "again", "entry": "more"}},
+        ).run()
+        with pytest.raises(
+            ValueError, match=r"has 2 network steps on the way to its output \(\['network', 'again'\]\)"
+        ):
+            AnalysisModel(two).internal_model()
+
     def test_a_path_that_is_more_than_the_network_is_refused_naming_the_ones_there_are(
         self, source: Path, tmp_path: Path
     ) -> None:

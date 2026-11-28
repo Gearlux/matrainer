@@ -196,7 +196,10 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   `loaded_model()`, duck-typed: recordstream's `ModelPredict`) — never a second load of the weights or a hook of
   their own, and no torch import here. `forward` runs one step only (`from_` = the entry it reads, `to` = its raw
   output or a tap) and refuses a result without a gradient graph when gradients were asked
-  (`tests/test_model_stages.py::TestTheNetworkStepAlone`).
+  (`tests/test_model_stages.py::TestTheNetworkStepAlone`). `internal_model()` with no stage is the model of the ONE
+  network step on the way to the output — never "the step that writes `output`", which a postprocessing step
+  after the network may be; none or several is a refusal naming them
+  (`::test_without_a_stage_the_internal_model_is_the_network_steps`).
 - `PoolBoxes` pools a `[C, H, W]` feature map over boxes taken into the network's frame by the record's `frames`
   (recordstream); with no mapping it accepts only boxes whose canvas fits the map and refuses otherwise, never
   assuming a stretch. numpy only.

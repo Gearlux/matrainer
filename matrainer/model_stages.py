@@ -26,7 +26,7 @@ import inspect
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union, get_args
+from typing import Any, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union, cast, get_args
 
 import confluid
 import numpy as np
@@ -578,15 +578,34 @@ class AnalysisModel:
             paths.extend((start, to) for start, read in stages.items() if read.entry == key)
         return paths
 
-    def internal_model(self, stage: str = OUTPUT_STAGE) -> Any:
-        """The model of the step that writes ``stage``, as inference runs it: built, its weights loaded, in eval
-        mode, on the step's device. For a torch package it is the ``nn.Module`` — what an attribution library
-        asks for. It is the object :meth:`forward` and :meth:`transform` run for that stage, never a copy.
+    def internal_model(self, stage: str = "") -> Any:
+        """The model of the package's network step, as inference runs it: built, its weights loaded, in eval mode,
+        on the step's device. For a torch package it is the ``nn.Module`` — what an attribution library asks for.
+        It is the object :meth:`forward` and :meth:`transform` run, never a copy.
 
         Args:
-            stage: A stage the network step writes (``output``, ``model_output``, ``latent``, …).
+            stage: Blank (default) = the network step on the way to the package's output, wherever the output
+                itself is written (a step after the network may hold it). A stage's name = the model of the step
+                that writes that stage (``model_output``, ``latent``, …): the way to say which, for a package
+                with several network steps.
         """
-        return self._network(stage, "AnalysisModel.internal_model")[0].loaded_model()
+        owner = "AnalysisModel.internal_model"
+        if stage:
+            return self._network(stage, owner)[0].loaded_model()
+        steps = self._op(OUTPUT_STAGE)._ready()[0].flow_steps
+        networks = [step for step in steps if _runs_a_model(step.op)]
+        if len(networks) != 1:
+            names = [step.name for step in networks]
+            found = (
+                f"has {len(networks)} network steps on the way to its output ({names})"
+                if networks
+                else f"has no network step on the way to its output (its steps there: {[step.name for step in steps]})"
+            )
+            raise ValueError(
+                f"{owner}: the package {self.path} {found} — a network step is one whose op gives its model and "
+                f"runs it (ModelPredict). Name a stage the step you mean writes: {self._network_stages() or 'none'}"
+            )
+        return cast(Any, networks[0].op).loaded_model()
 
     def forward(self, x: Any, from_: str = "model_input", to: str = "model_output", gradients: bool = True) -> Any:
         """The network step alone: a batch at stage ``from_`` in, the model's tensors at stage ``to`` out.

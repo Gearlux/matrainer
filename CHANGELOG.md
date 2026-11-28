@@ -24,7 +24,8 @@ All notable changes to this project are documented here. The format follows
 - **The network step alone, with gradients** — `AnalysisModel.forward(x, from_=, to=)` runs a package's network step
   on a batch and returns the model's own tensors for a stage it gives (its raw output or a tap), graph kept, so the
   result can be differentiated with respect to the batch; `gradient_paths()` lists the `(from, to)` pairs it runs,
-  and `internal_model(stage)` is the step's model as inference runs it.
+  and `internal_model()` is the network step's model as inference runs it (a stage's name picks the step where a
+  package has several).
 - **`PoolBoxes`** — one feature vector per box, a feature-map stage pooled over the cells each box covers; boxes
   stated on the stored picture are taken into the network's frame by the record's frame mappings.
 - **Record metrics** — a metric a project defines itself, as a row per record and a fold over any set of rows
