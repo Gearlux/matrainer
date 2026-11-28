@@ -200,6 +200,9 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   network step on the way to the output — never "the step that writes `output`", which a postprocessing step
   after the network may be; none or several is a refusal naming them
   (`::test_without_a_stage_the_internal_model_is_the_network_steps`).
+- `PoolBoxes` writes ONE `[N, C]` array on the picture's record and never makes records itself: a record per box
+  is the next step's, recordstream's `BoxesToRecords` (`rows: {box_latent: latent}`), which names each box
+  `<record id>@<entry>.<place>` (`tests/test_model_stages.py::TestPoolBoxesGivesEachBoxAVector::test_each_box_can_be_made_a_record_of_its_own`).
 - `PoolBoxes` pools a `[C, H, W]` feature map over boxes taken into the network's frame by the record's `frames`
   (recordstream); with no mapping it accepts only boxes whose canvas fits the map and refuses otherwise, never
   assuming a stretch. numpy only.

@@ -690,6 +690,25 @@ class TestPoolBoxesGivesEachBoxAVector:
         assert out["box_latent"].tolist() == [[0.5, 0.0], [2.0, 2.5], [2.0, 2.0]]
         assert PoolBoxes(stride=16, pool="max")(self._record([[0, 0, 32, 16]]))["box_latent"].tolist() == [[1.0, 0.0]]
 
+    def test_each_box_can_be_made_a_record_of_its_own(self) -> None:
+        from recordstream.core.stream import Stream
+        from recordstream.ops.structure import BoxesToRecords
+
+        from matrainer.model_stages import PoolBoxes
+
+        picture = {**self._record([[0, 0, 32, 16], [16, 32, 64, 64]]), "record_id": "file:///data/pictures#a/1.png"}
+        ops = [PoolBoxes(stride=16), BoxesToRecords(boxes="target", rows={"box_latent": "latent"})]
+        first, second = list(Stream(source=[picture], ops=ops))
+        assert first["record_id"] == "file:///data/pictures#a/1.png@target.0"
+        assert second["parent_id"] == "file:///data/pictures#a/1.png"
+        assert first["latent"].tolist() == [0.5, 0.0] and second["latent"].tolist() == [2.0, 2.5]
+        assert second["box"].boxes == [[16, 32, 64, 64]] and sorted(second) == [
+            "box",
+            "latent",
+            "parent_id",
+            "record_id",
+        ]
+
     def test_a_box_outside_the_map_has_no_vector_and_no_boxes_give_none(self) -> None:
         from matrainer.model_stages import PoolBoxes
 

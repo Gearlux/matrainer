@@ -232,6 +232,16 @@ feature-map stage over the cells the box covers:
 the labelled boxes give every labelled object a vector, also one the detector missed; the detector's own give
 one per detection.
 
+For an analysis of the boxes themselves, one more step makes each box a record of its own (recordstream's
+`BoxesToRecords`): it holds its box, its vector, the id `<the picture's id>@target.<place>` and the picture's id
+as `parent_id`. The picture's records must carry their id (read the dataset through `IdentifiedSource`).
+
+```yaml
+- !class:matrainer.model_stages.ModelStage {path: runs/a/package, to: feature_map}
+- !class:matrainer.model_stages.PoolBoxes {features: feature_map, boxes: target, stride: 32, output: box_latent}
+- !class:recordstream.ops.structure.BoxesToRecords {boxes: target, rows: {box_latent: latent}}
+```
+
 The boxes are taken from the frame they are stated in (`boxes_frame`, the stored picture by default) into the
 network's input (`frame`, `model` by default) through the mappings the record carries — the ones the package's
 resizing step wrote (`ResizeDetection(frame: model)`, or `ModelPredict(model_frame: model)` for a detector that
