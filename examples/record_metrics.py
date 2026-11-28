@@ -13,6 +13,8 @@ Asserts what `docs/record-metrics.md` claims, on three records small enough to s
 * what the metric reads is read off its inputs, and it is offered only where a model and a dataset fit;
 * the rows are kept in a derived store by record id: a second run and a slice run no model, another
   setting of the metric runs no model, another model gets rows of its own;
+* an app that keeps each record's numbers in a cache of its own gets the value over the records its filter
+  keeps from `folded`;
 * in a torchmetrics collection it reports beside the other metrics, whatever the batches.
 
 The "model" is a stand-in that writes each record's known detections and counts its runs, so the example
@@ -33,7 +35,7 @@ from recordstream.ops.derive import Derive
 from recordstream.storage.derived import DerivedStore
 from torchmetrics import MetricCollection
 
-from matrainer.record_metrics import MetricNeeds, RecordMetric, kept_rows, metric_needs, offered_metrics
+from matrainer.record_metrics import MetricNeeds, RecordMetric, folded, kept_rows, metric_needs, offered_metrics
 from matrainer.torch import TorchRecordMetric
 
 
@@ -192,6 +194,23 @@ def the_rows_are_kept_by_record_id() -> None:
     print("kept: 3 model runs for the first pass, 0 for a second pass, a slice and another metric setting")
 
 
+def the_value_over_the_records_an_app_keeps() -> None:
+    """An app keeps each record's numbers in a cache of its own; `folded` gives the value over any of them."""
+    metric = SmallObjectRecall()
+    graph = [CannedDetector(), metric]  # the ops of the graph the app ran
+    # Six records as the app keeps them: a, b, c twice over, each the metric's numbers beside the app's own entries.
+    kept = [{"known": key, **metric.run(**RECORDS[key])} for _turn in range(2) for key in "abc"]
+
+    over_all = folded(graph, kept)
+    assert over_all == [{"metric": "SmallObjectRecall", "name": "small_object_recall", "value": 0.6, "records": 6}]
+    # What a filter keeps: the records where an object was missed, then every record but the two b's.
+    assert folded(graph, [record for record in kept if record["small_missed"] > 0])[0]["value"] == 2 / 6
+    assert folded(graph, [record for record in kept if record["known"] != "b"])[0]["value"] == 0.75
+    # A record the model has not run on holds no numbers: it is left out, and the count says so.
+    assert folded(graph, kept + [{"known": "d"}])[0]["records"] == 6
+    print("over an app's kept records: 0.6 over all six, 0.33 where an object was missed, 0.75 without the b's")
+
+
 def as_a_loop_hands_it(boxes: Boxes) -> Dict[str, torch.Tensor]:
     """One picture's boxes as a detection loop hands them to a metric: a dict of tensors."""
     handed = {
@@ -220,4 +239,5 @@ if __name__ == "__main__":
     a_row_per_record_and_a_fold()
     what_it_reads_decides_where_it_is_offered()
     the_rows_are_kept_by_record_id()
+    the_value_over_the_records_an_app_keeps()
     in_a_trainers_metrics_slot()

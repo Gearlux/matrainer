@@ -52,8 +52,10 @@ framework-free loop and an app use it as they are; the torchmetrics side lives i
 It is not re-exported from the package root, which is the tracking surface.
 """
 
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union, get_args
+from numbers import Real
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union, get_args
 
 from confluid.registry import get_registry, marks
 from loggair import get_logger
@@ -72,6 +74,7 @@ __all__ = [
     "MetricNeeds",
     "RecordMetric",
     "declared_item",
+    "folded",
     "kept_rows",
     "list_metrics",
     "metric_needs",
@@ -295,3 +298,69 @@ def kept_rows(
             row[name] = table.get(record_id)
         rows.append(row)
     return rows
+
+
+def _metrics_in(ops: Any) -> List[RecordMetric]:
+    """The record metrics among ``ops``, in order — also those inside an op's own ``ops`` list (a ``Derive``)."""
+    if isinstance(ops, RecordMetric):
+        return [ops]
+    inner = ops if isinstance(ops, (list, tuple)) else getattr(ops, "ops", None)
+    if not isinstance(inner, (list, tuple)):
+        return []
+    return [metric for op in inner for metric in _metrics_in(op)]
+
+
+def folded(ops: Any, records: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """The value of every record metric among ``ops`` over ``records`` — what an app shows for the records its
+    filter keeps.
+
+    An app that ran a graph keeps each record's numbers in a cache of its own (the numbers its filter and its
+    sort read). Handed that graph's ops and those kept records, this reads each metric's numbers back by the
+    metric's own output names — whatever entry ``keys`` had each written under — and folds them. No record is
+    read and no model runs.
+
+    Args:
+        ops: The ops of the graph the app ran, or one metric. Ops that are no record metric are passed over; a
+            metric inside another op's ``ops`` list is found.
+        records: One mapping per kept record: entry name -> the value kept. A record that lacks one of a
+            metric's numbers (the model has not run on it) is left out for that metric.
+
+    Returns:
+        One ``{"metric", "name", "value", "records"}`` dict per number a metric's fold gives, in the graph's
+        order: the metric's class name, the number's name, the number (``None`` when it is not finite, so the
+        answer stays JSON) and how many records it was folded over. A metric none of whose numbers any record
+        holds gives nothing; neither does a value of a fold that is no number.
+
+    Example::
+
+        folded(graph_ops, [kept[record_id] for record_id in ids_the_filter_keeps])
+        # [{'metric': 'SmallObjectRecall', 'name': 'small_object_recall', 'value': 0.75, 'records': 4}]
+    """
+    metrics = _metrics_in(ops)
+    if not metrics:
+        return []  # before a record is looked at: a graph without a metric costs its caller nothing
+    kept = list(records)
+    answers: List[Dict[str, Any]] = []
+    for metric in metrics:
+        names = [slot.name for slot in algorithm_spec(metric).outputs]
+        entries = list(metric.produces)
+        rows: List[Dict[str, Any]] = []
+        for record in kept:
+            values = [record.get(entry) for entry in entries]
+            if all(value is not None for value in values):
+                rows.append(dict(zip(names, values)))
+        if not rows:
+            continue
+        for name, value in metric.fold(rows).items():
+            if isinstance(value, bool) or not isinstance(value, Real):
+                continue
+            number = float(value)
+            answers.append(
+                {
+                    "metric": type(metric).__name__,
+                    "name": str(name),
+                    "value": number if math.isfinite(number) else None,
+                    "records": len(rows),
+                }
+            )
+    return answers

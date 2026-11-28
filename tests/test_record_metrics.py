@@ -31,7 +31,15 @@ from recordstream.items import Boxes, Image
 from recordstream.ops.derive import Derive
 from recordstream.storage.derived import DerivedStore
 
-from matrainer.record_metrics import MetricNeeds, RecordMetric, kept_rows, list_metrics, metric_needs, offered_metrics
+from matrainer.record_metrics import (
+    MetricNeeds,
+    RecordMetric,
+    folded,
+    kept_rows,
+    list_metrics,
+    metric_needs,
+    offered_metrics,
+)
 
 
 def _overlap(found: np.ndarray, truth: np.ndarray) -> np.ndarray:
@@ -351,6 +359,105 @@ class TestTheRowsAreKeptByRecordId:
         producer = _score_into(tmp_path, metric)
         with pytest.raises(KeyError, match="never-scored"):
             kept_rows(DerivedStore(root=str(tmp_path)), producer, metric, ["a", "never-scored"])
+
+
+# ---------------------------------------------------------------------------
+# The value over the records an app keeps
+# ---------------------------------------------------------------------------
+def _kept_by_an_app() -> List[Dict[str, Any]]:
+    """Six records as an app keeps them once its graph ran: the three known ones twice over (a, b, c, a, b, c),
+    each the numbers the metric gave beside whatever else the app keeps of the record."""
+    metric = SmallObjectRecall()
+    return [{"known": key, "file": f"{key}{turn}.png", **_row(metric, key)} for turn in (0, 1) for key in "abc"]
+
+
+class TestTheValueOverAnAppsKeptRecords:
+    """An app keeps each record's numbers in a cache of its own and filters on them; the value over the records a
+    filter keeps is the fold of those numbers — 6 of 10 found over all six, 2 of 6 where an object was missed,
+    6 of 8 without the two records b."""
+
+    def test_the_three_known_values(self) -> None:
+        kept = _kept_by_an_app()
+        ops = [CannedDetector(), SmallObjectRecall()]
+        assert folded(ops, kept) == [
+            {"metric": "SmallObjectRecall", "name": "small_object_recall", "value": pytest.approx(0.6), "records": 6}
+        ]
+        missed = folded(ops, [record for record in kept if record["small_missed"] > 0])
+        assert (missed[0]["value"], missed[0]["records"]) == (pytest.approx(1 / 3), 4)
+        without_b = folded(ops, [record for record in kept if record["known"] != "b"])
+        assert (without_b[0]["value"], without_b[0]["records"]) == (pytest.approx(0.75), 4)
+
+    def test_one_metric_is_a_graph_of_one(self) -> None:
+        assert folded(SmallObjectRecall(), _kept_by_an_app())[0]["value"] == pytest.approx(0.6)
+
+    def test_a_graph_without_a_metric_has_no_value(self) -> None:
+        assert folded([CannedDetector(), "not an op", None], _kept_by_an_app()) == []
+
+    def test_a_graph_without_a_metric_looks_at_no_record(self) -> None:
+        """An app hands its records as it walks them: nothing is walked for a graph that holds no metric."""
+        walked: List[int] = []
+
+        def records() -> Iterator[Dict[str, Any]]:
+            for number, record in enumerate(_kept_by_an_app()):
+                walked.append(number)
+                yield record
+
+        assert folded([CannedDetector()], records()) == []
+        assert walked == []
+
+    def test_a_metric_inside_another_ops_own_list_is_found(self, tmp_path: Path) -> None:
+        """A graph that keeps its rows wraps the metric in a ``Derive``."""
+        wrapped = Derive(ops=[CannedDetector(), SmallObjectRecall()], outputs=["small_objects"], store=None)
+        assert [entry["name"] for entry in folded([wrapped], _kept_by_an_app())] == ["small_object_recall"]
+
+    def test_a_record_without_the_numbers_is_left_out_and_counted_out(self) -> None:
+        """A record the model has not run on yet, and one whose number was kept as nothing."""
+        kept = _kept_by_an_app()
+        kept[1] = {"known": "b", "file": "b0.png"}
+        kept[2] = {**kept[2], "small_found": None}
+        (entry,) = folded(SmallObjectRecall(), kept)
+        # left: a (2 of 2), a (2 of 2), b (0 of 1), c (1 of 2)
+        assert (entry["value"], entry["records"]) == (pytest.approx(5 / 7), 4)
+
+    def test_no_record_with_the_numbers_gives_no_value(self) -> None:
+        assert folded(SmallObjectRecall(), []) == []
+        assert folded(SmallObjectRecall(), [{"known": "a"}]) == []
+
+    def test_numbers_kept_under_other_entries_are_read_through_keys(self) -> None:
+        metric = SmallObjectRecall(keys={"small_objects": "tiny", "small_found": "tiny_found"})
+        kept = [{"tiny": 2, "tiny_found": 1, "small_missed": 1}, {"tiny": 2, "tiny_found": 2, "small_missed": 0}]
+        (entry,) = folded(metric, kept)
+        assert (entry["value"], entry["records"]) == (pytest.approx(0.75), 2)
+
+    def test_a_value_that_is_not_a_number_is_none(self) -> None:
+        """Nothing under 16 pixels: the recall was not measured, and a list answer cannot carry a NaN."""
+        metric = SmallObjectRecall(max_side=16)
+        kept = [_row(metric, key) for key in "abc"]
+        assert folded(metric, kept) == [
+            {"metric": "SmallObjectRecall", "name": "small_object_recall", "value": None, "records": 3}
+        ]
+
+    def test_every_metric_of_a_graph_gives_its_values_in_the_graphs_order(self) -> None:
+        kept = [{**record, "detections": 3} for record in _kept_by_an_app()]
+        answers = folded([OnlyPredictions(), SmallObjectRecall()], kept)
+        assert [(entry["metric"], entry["name"]) for entry in answers] == [
+            ("OnlyPredictions", "detections_per_record"),
+            ("SmallObjectRecall", "small_object_recall"),
+        ]
+        assert answers[0]["value"] == 3.0
+
+    def test_only_the_numbers_of_a_fold_are_values(self) -> None:
+        class WithAList(RecordMetric):
+            predictions: Boxes = Input(doc="The detections.")
+            detections: int = Output(doc="How many there are.")
+
+            def fold(self, rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+                counts = [row["detections"] for row in rows]
+                return {"per_record": counts, "most": max(counts), "any": bool(counts)}
+
+        assert folded(WithAList(), [{"detections": 3}, {"detections": 1}]) == [
+            {"metric": "WithAList", "name": "most", "value": 3.0, "records": 2}
+        ]
 
 
 # ---------------------------------------------------------------------------

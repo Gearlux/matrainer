@@ -290,6 +290,10 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   (`tests/test_record_metrics.py::TestTheRowsAreKeptByRecordId`).
 - Whoever chooses metrics for a model and a dataset asks `offered_metrics(output=, target=)`; a refusal is `why_not`'s
   words (`tests/test_record_metrics.py::TestFindingMetrics`).
+- An app that shows a metric's value over the records its filter keeps calls `folded(ops, records)` with the ops of the
+  graph it ran and the per-record numbers it already keeps — never a fold or a `keys` lookup of its own. A record
+  without the numbers is left out and counted out (`records`); a value that is not finite is `None`, so the answer is
+  JSON (`tests/test_record_metrics.py::TestTheValueOverAnAppsKeptRecords`).
 - `TorchRecordMetric` is a torchmetrics `Metric` written out in the slot's YAML: `build_metric_collection` and
   `MetricsSpec` do not know record metrics. Its rows are a plain list, not torchmetrics states, so it overrides
   `forward` (torchmetrics' own would drop the kept rows) and refuses an evaluation on several processes; a metric

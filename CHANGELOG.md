@@ -34,6 +34,9 @@ All notable changes to this project are documented here. The format follows
   dataset allow and says why another is not; `matrainer.torch.TorchRecordMetric` puts one in a `metrics:` slot
   beside the torchmetrics ones
   ([`docs/record-metrics.md`](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md)).
+- **`matrainer.record_metrics.folded(ops, records)`** — the value of every record metric of a graph over the
+  records an app keeps (the numbers its filter and sort already read): what a list shows for the records a filter
+  keeps, with how many records it was folded over. No record is read and no model runs.
 
 ## [0.1.0a3] — 2026-11-26
 

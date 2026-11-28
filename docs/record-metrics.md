@@ -170,6 +170,31 @@ metric.fold(kept_rows(store, rows.producer, metric, ["a", "c"]))     # {'small_o
 `kept_rows` reads a row back by the metric's own output names, whatever entry `keys` wrote each under, and
 names the record that has no kept row.
 
+## The value over the records an app keeps
+
+An app that runs a graph over its records usually keeps each record's numbers in a cache of its own: the
+numbers its filter and its sort already read. `folded` gives the value of every metric of that graph over any
+of those records, for example the ones a filter keeps:
+
+```python
+from matrainer.record_metrics import folded
+
+folded(graph_ops, kept)
+# [{'metric': 'SmallObjectRecall', 'name': 'small_object_recall', 'value': 0.6, 'records': 6}]
+
+folded(graph_ops, [record for record in kept if record["small_missed"] > 0])
+# [{'metric': 'SmallObjectRecall', 'name': 'small_object_recall', 'value': 0.333…, 'records': 4}]
+```
+
+- `graph_ops` is the list of ops the app ran, or one metric. Ops that are no record metric are passed over,
+  and a metric inside another op's own `ops` list (a `Derive`) is found.
+- `kept` holds one mapping per record, entry name to the value kept. A record that lacks one of a metric's
+  numbers is left out for that metric, and `records` says how many were folded.
+- A value that is not a finite number comes back as `None`, so the answer can be sent as JSON. A value of a
+  fold that is no number at all (a list) is left out.
+
+No record is read and no model runs.
+
 ## In a training loop (`matrainer.torch.TorchRecordMetric`, `matrainer[torch]`)
 
 `TorchRecordMetric` is a torchmetrics metric that holds a record metric. It goes wherever a torchmetrics
