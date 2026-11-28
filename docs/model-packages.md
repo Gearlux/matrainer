@@ -17,7 +17,7 @@ Write a package with the `PackageModel` runnable (`recordstream run package.yaml
 ```yaml
 runnable: !class:matrainer.model_package.PackageModel
   graph: config/model.yaml                 # a flow graph: `flow:` + `outputs:`, includes allowed
-  weights:                                 # predictor slot (a dotted key into the graph) -> its file
+  weights:                                 # predictor slot (a dotted key into the graph) -> its file or folder
     flow.detect.op.model.checkpoint_path: ./runs/a/checkpoint_best_total.pth
   graphs: copy                             # copy | reference
   weight_files: copy                       # copy | reference
@@ -31,17 +31,44 @@ runs/a/package/
   package.yaml        # the entry graph, every graph and weights file with its sha256, the class
                       # names, the installed versions of the distributions the graph's classes come from
   graphs/...          # graphs: copy — the graph and every file it includes, in their own layout
-  weights/...         # weight_files: copy — each weights file
+  weights/...         # weight_files: copy — each weights file, a weights folder whole
   class_names.json    # recordstream's LabelMap format (as save_class_names writes it)
 ```
 
 | setting | `copy` | `reference` |
 |---|---|---|
 | `graphs` | the package holds the graph files: an edit of the source later changes nothing | the package records their paths relative to itself and follows every edit |
-| `weight_files` | the package holds the weights | the package records the weights file's path |
+| `weight_files` | the package holds the weights | the package records the weights file's (or folder's) path |
 
 Running the writer again replaces the package; a folder holding anything else is refused untouched
 (`PackageModel: runs/a holds files and is not a package (it has no package.yaml)`).
+
+**Weights that are a folder.** Some libraries keep a model as several files read from one folder: its
+settings, its weights, the settings of what prepares its input. Name the folder as the slot's weights and the
+package holds it whole — every file under it, a link copied as the file it points to — and fills the slot
+with the folder's path:
+
+```yaml
+  weights:
+    flow.detect.op.model.model_name: ./runs/hub/model     # config.json, model.safetensors, preprocessor_config.json
+```
+
+```yaml
+# package.yaml
+weights:
+  flow.detect.op.model.model_name:
+    path: weights/model
+    size: 80910521                 # its files together
+    sha256: 00efcefb09f2…          # of its listing: one `<sha256>  <path>` line a file, in path order
+    files:
+    - {path: config.json, size: 5437, sha256: ed051ec77cb4…}
+    - {path: model.safetensors, size: 80904640, sha256: d18309d0d7ea…}
+    - {path: preprocessor_config.json, size: 444, sha256: cd38cd59999e…}
+```
+
+Two folders holding the same files under the same names give one `sha256`, wherever they are; one byte or one
+name apart, another. The folder is taken as it is: one that also holds a training's state (an optimizer's)
+brings that along, so name the folder that holds the model alone. A folder holding no file is refused.
 
 Run a package with the `ModelPackage` op — one step in any flow graph or stream:
 
@@ -59,7 +86,7 @@ flow:
 ```
 
 The op reads the package on first use (its constructor reads nothing), fills each weights slot with
-the file's absolute path, and applies `overrides` after both — confluid's one rule, the last spec
+the file's (or the folder's) absolute path, and applies `overrides` after both — confluid's one rule, the last spec
 wins — so any setting of the package's graph is reachable without editing the package. It is one
 sealed step: a step-through tracer sees `model`, not the package's inner steps. A worker process
 gets the op without its loaded graph and reads the package itself. `read_package(path)` returns

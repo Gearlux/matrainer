@@ -7,7 +7,8 @@ predictor, postprocessing steps), and every consumer that ran the checkpoint had
 graph by hand. A package is that graph, written once, beside the weights it loads:
 
 * :class:`PackageModel` — a runnable (``runnable:`` of a config) that writes a package from a flow
-  graph file and the weights files its predictor slots load;
+  graph file and the weights its predictor slots load: each a file, or a folder for a model its
+  library keeps as several files read from one folder;
 * :class:`ModelPackage` — the op that runs a package on a record, one step in any flow graph;
 * :func:`read_package` — the package file as plain data.
 
@@ -16,7 +17,7 @@ The folder::
     package.yaml        what is in it: the entry graph, every graph file and weights file with its
                         digest, the class names, the installed versions of the graph's packages
     graphs/...          (graphs: copy) the entry graph and every file it includes, in their layout
-    weights/...         (weight_files: copy) each weights file
+    weights/...         (weight_files: copy) each weights file, a weights folder whole
     class_names.json    (when class names are given) recordstream's LabelMap format
 
 ``copy`` freezes a package: a later edit of the source graph does not change what it runs.
@@ -32,6 +33,7 @@ no second rule. Architecture rationale: ``docs/architecture.md`` ("Model package
 """
 
 import copy
+import hashlib
 import os
 import shutil
 from datetime import datetime, timezone
@@ -260,8 +262,10 @@ class PackageModel:
     Args:
         graph: The flow graph file — a document with ``flow:`` (and ``outputs:``) — that runs the model
             on one record: its preprocessing, the predictor, its postprocessing.
-        weights: Predictor slot -> the weights file it loads. A slot is a dotted key into the graph
-            (``flow.detect.op.model.checkpoint_path``); the package fills it with the file's path.
+        weights: Predictor slot -> the weights file it loads, or the FOLDER for a model its library reads
+            from one (settings, weights and more as separate files). A slot is a dotted key into the graph
+            (``flow.detect.op.model.checkpoint_path``); the package fills it with the file's or the
+            folder's path. A folder is taken whole, every file under it.
         output_dir: The package folder to write.
         graphs: ``copy`` puts the graph and every file it includes into the package (an edit of the
             source later changes nothing); ``reference`` records their paths relative to the package.
@@ -318,8 +322,10 @@ class PackageModel:
         written = dict(self.weights or {})
         weights = {slot: _absolute(_expand(path)) for slot, path in written.items()}
         for slot, path in weights.items():
-            if not path.is_file():
+            if not path.is_file() and not path.is_dir():
                 raise ValueError(f"PackageModel: the weights of {slot}, {written[slot]}, do not exist")
+            if path.is_dir() and not _folder_files(path):
+                raise ValueError(f"PackageModel: the weights of {slot}, {written[slot]}, are a folder holding no file")
         if self.weight_files == "copy":
             self._refuse_shared_names(weights)
         out = _absolute(_expand(self.output_dir))
@@ -369,7 +375,8 @@ class PackageModel:
 
     @staticmethod
     def _refuse_shared_names(weights: Dict[str, Path]) -> None:
-        """Copied weights land in ONE folder by their file names, so two of one name would overwrite each other."""
+        """Copied weights land in ONE folder by their names (a file's, a folder's), so two of one name would
+        overwrite each other."""
         seen: Dict[str, str] = {}
         for slot, path in weights.items():
             if path.name in seen:
@@ -410,17 +417,45 @@ class PackageModel:
         return files, (Path(GRAPHS_DIR) / entry.resolve().relative_to(common)).as_posix()
 
     def _place_weights(self, weights: Dict[str, Path], staging: Path, out: Path) -> Dict[str, Dict[str, Any]]:
-        """Copy (or reference) each weights file; returns slot -> its entry (path, size, digest)."""
+        """Copy (or reference) each weights file or folder; returns slot -> its entry (path, size, digest).
+
+        A folder's entry also lists its ``files`` (path below it, size, digest); its ``size`` is their sum and its
+        ``sha256`` the digest of that listing, so one key says whether two packages hold the same weights
+        whichever form they are in.
+        """
         placed: Dict[str, Dict[str, Any]] = {}
         for slot, path in weights.items():
-            facts = {"size": path.stat().st_size, "sha256": file_digest(path)}
+            facts: Dict[str, Any]
+            if path.is_dir():
+                files = _folder_files(path)
+                facts = {"size": sum(one["size"] for one in files), "sha256": _listing_digest(files), "files": files}
+            else:
+                facts = {"size": path.stat().st_size, "sha256": file_digest(path)}
             if self.weight_files == "reference":
                 placed[slot] = {"path": os.path.relpath(path, out), **facts}
                 continue
             (staging / WEIGHTS_DIR).mkdir(exist_ok=True)
-            shutil.copy2(path, staging / WEIGHTS_DIR / path.name)
+            if path.is_dir():
+                # Links are followed: a library's download cache keeps a model's folder as links into its blobs.
+                shutil.copytree(path, staging / WEIGHTS_DIR / path.name)
+            else:
+                shutil.copy2(path, staging / WEIGHTS_DIR / path.name)
             placed[slot] = {"path": f"{WEIGHTS_DIR}/{path.name}", **facts, "source": contract_roots(str(path))}
         return placed
+
+
+def _folder_files(folder: Path) -> List[Dict[str, Any]]:
+    """Every file under ``folder``, a link read as the file it points to, sorted by its path below the folder:
+    that path, its size and its digest."""
+    found = sorted((path.relative_to(folder).as_posix(), path) for path in folder.rglob("*") if path.is_file())
+    return [{"path": name, "size": path.stat().st_size, "sha256": file_digest(path)} for name, path in found]
+
+
+def _listing_digest(files: Sequence[Mapping[str, Any]]) -> str:
+    """The digest of a folder: SHA-256 of its listing, one ``<sha256>  <path>`` line a file, in path order. Two
+    folders holding the same files under the same names give one digest, wherever they are."""
+    listing = "".join(f"{one['sha256']}  {one['path']}\n" for one in files)
+    return hashlib.sha256(listing.encode()).hexdigest()
 
 
 def _header(command: Optional[str]) -> str:

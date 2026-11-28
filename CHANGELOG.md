@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **A package's weights may be a folder** — `PackageModel(weights={slot: <folder>})` holds a model its library
+  keeps as several files read from one folder (settings, weights, the settings of what prepares its input):
+  the folder is copied whole into `weights/<its name>/`, a link as the file it points to, and the slot is
+  filled with the folder's path. Its entry in `package.yaml` lists each file with its size and digest, and
+  carries one `sha256` over that listing, so two packages of the same folder share a space id. A folder used
+  to be refused as weights that "do not exist".
 - **A model package declares stages** — `PackageModel(stages=)` writes the named points of its graph an analysis
   may read (`model_input`, `latent`, `feature_map`, `model_output`, `output`, or its own) into `package.yaml`.
   `ModelStage(path, to)` takes a record to a stage by running the package's own graph up to that step — only the

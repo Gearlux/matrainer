@@ -6,7 +6,10 @@ after it (the postprocessing). ``PutField`` stands in for each, so the record a 
 exactly which file and which value every step was given.
 """
 
+import hashlib
+import os
 import pickle
+import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -359,6 +362,126 @@ def test_a_graph_without_a_flow_is_refused(source: Path, tmp_path: Path) -> None
 
     with pytest.raises(ValueError, match="has no `flow:` — a package runs a flow graph"):
         _package(source, tmp_path / "pkg", graph=str(source / "cfg" / "steps.yaml"))
+
+
+# --------------------------------------------------------------------------- #
+# A weights entry that is a FOLDER: a model some libraries keep as several files read from one folder
+# --------------------------------------------------------------------------- #
+
+
+def _model_folder(source: Path) -> Path:
+    """A model kept as a folder: its settings, its weights and a file one level down."""
+    folder = source / "runs" / "model"
+    (folder / "nested").mkdir(parents=True)
+    (folder / "config.json").write_text('{"labels": 3}')
+    (folder / "weights.bin").write_bytes(b"weights v1")
+    (folder / "nested" / "more.txt").write_text("more")
+    return folder
+
+
+def _folder_entry(folder: Path, out: Path, source: Path, **kwargs: Any) -> Dict[str, Any]:
+    package = _package(source, out, weights={_SLOT: str(folder)}, **kwargs)
+    entry: Dict[str, Any] = read_package(package)["weights"][_SLOT]
+    return entry
+
+
+def test_a_weights_folder_is_copied_whole_and_listed_file_by_file(source: Path, tmp_path: Path) -> None:
+    folder = _model_folder(source)
+    out = _package(source, tmp_path / "pkg", weights={_SLOT: str(folder)})
+
+    assert sorted(str(p.relative_to(out)) for p in (out / "weights").rglob("*") if p.is_file()) == [
+        "weights/model/config.json",
+        "weights/model/nested/more.txt",
+        "weights/model/weights.bin",
+    ]
+    assert (out / "weights" / "model" / "weights.bin").read_bytes() == b"weights v1"
+    entry = read_package(out)["weights"][_SLOT]
+    files = [
+        {"path": "config.json", "size": 13, "sha256": file_digest(folder / "config.json")},
+        {"path": "nested/more.txt", "size": 4, "sha256": file_digest(folder / "nested" / "more.txt")},
+        {"path": "weights.bin", "size": 10, "sha256": file_digest(folder / "weights.bin")},
+    ]
+    # The folder's digest is the digest of its listing: one `<sha256>  <path>` line a file, sorted by path.
+    listing = "".join(f"{one['sha256']}  {one['path']}\n" for one in files)
+    assert entry == {
+        "path": "weights/model",
+        "size": 27,
+        "sha256": hashlib.sha256(listing.encode()).hexdigest(),
+        "files": files,
+        "source": str(folder),
+    }
+
+
+def test_a_package_fills_the_slot_with_the_folder_inside_it(source: Path, tmp_path: Path) -> None:
+    out = _package(source, tmp_path / "pkg", weights={_SLOT: str(_model_folder(source))})
+    shutil.rmtree(source / "runs" / "model")  # the package needs nothing outside it
+
+    assert _values(ModelPackage(path=str(out))({}))["weights"] == str(out / "weights" / "model")
+    assert (out / "weights" / "model" / "nested" / "more.txt").read_text() == "more"
+
+
+def test_a_folders_digest_is_its_files_contents_and_their_names(source: Path, tmp_path: Path) -> None:
+    """Two folders holding the same files are one model wherever they are; one byte or one name apart they are
+    two — what a stage's space id reads."""
+    folder = _model_folder(source)
+    first = _folder_entry(folder, tmp_path / "first", source)
+
+    elsewhere = tmp_path / "elsewhere" / "model"
+    shutil.copytree(folder, elsewhere)
+    assert _folder_entry(elsewhere, tmp_path / "second", source)["sha256"] == first["sha256"]
+
+    (elsewhere / "config.json").write_text('{"labels": 4}')
+    changed = _folder_entry(elsewhere, tmp_path / "third", source)
+    assert changed["sha256"] != first["sha256"]
+
+    (elsewhere / "config.json").write_text('{"labels": 3}')
+    (elsewhere / "weights.bin").rename(elsewhere / "weights.safetensors")
+    assert _folder_entry(elsewhere, tmp_path / "fourth", source)["sha256"] != first["sha256"]
+
+
+def test_a_linked_file_in_a_folder_is_copied_as_the_file_it_points_to(source: Path, tmp_path: Path) -> None:
+    """A library's download cache keeps a model's folder as links into a store of blobs."""
+    folder = source / "runs" / "model"
+    (source / "blobs").mkdir()
+    folder.mkdir(parents=True)
+    (source / "blobs" / "abc123").write_bytes(b"weights v1")
+    os.symlink(source / "blobs" / "abc123", folder / "weights.bin")
+
+    out = _package(source, tmp_path / "pkg", weights={_SLOT: str(folder)})
+
+    copied = out / "weights" / "model" / "weights.bin"
+    assert copied.read_bytes() == b"weights v1" and not copied.is_symlink()
+    entry = read_package(out)["weights"][_SLOT]
+    assert entry["files"] == [{"path": "weights.bin", "size": 10, "sha256": file_digest(source / "blobs" / "abc123")}]
+
+
+def test_a_referenced_folder_is_named_not_copied(source: Path, tmp_path: Path) -> None:
+    folder = _model_folder(source)
+    out = _package(source, tmp_path / "pkg", weights={_SLOT: str(folder)}, weight_files="reference")
+
+    assert not (out / "weights").exists()
+    entry = read_package(out)["weights"][_SLOT]
+    assert (out / entry["path"]).resolve() == folder.resolve() and "source" not in entry
+    assert [one["path"] for one in entry["files"]] == ["config.json", "nested/more.txt", "weights.bin"]
+    assert _values(ModelPackage(path=str(out))({}))["weights"] == str(folder)
+
+
+def test_a_weights_folder_holding_no_file_is_refused(source: Path, tmp_path: Path) -> None:
+    (source / "runs" / "empty" / "nested").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match=f"the weights of {_SLOT}, .*empty, are a folder holding no file"):
+        _package(source, tmp_path / "pkg", weights={_SLOT: str(source / "runs" / "empty")})
+    assert not (tmp_path / "pkg").exists()
+
+
+def test_a_weights_folder_and_a_file_of_one_name_are_refused(source: Path, tmp_path: Path) -> None:
+    folder = _model_folder(source)
+    (source / "other").mkdir()
+    (source / "other" / "model").write_bytes(b"a file named like the folder")
+    weights = {_SLOT: str(folder), "flow.post.op.value": str(source / "other" / "model")}
+
+    with pytest.raises(ValueError, match="are both named model"):
+        _package(source, tmp_path / "pkg", weights=weights)
 
 
 def test_two_weights_files_of_one_name_are_refused(source: Path, tmp_path: Path) -> None:

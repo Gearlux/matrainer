@@ -152,6 +152,13 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   (via `save_class_names`). The author's graph files are copied byte for byte in their own layout,
   never rewritten; the weights path is never written into a graph — `package.yaml` maps the slot
   (`tests/test_model_package.py::test_a_copied_package_holds_every_graph_file_the_weights_and_the_class_names`).
+- A weights entry is a FILE or a FOLDER (a model its library reads from one folder: settings, weights and more).
+  A folder is taken whole, links followed, into `weights/<its name>/`; its entry carries the SAME keys as a
+  file's (`path`, `size`, `sha256`, `source`) plus `files`, and its `sha256` is the digest of its listing
+  (`<sha256>  <path>` a line, path order) — the one key `stage_space_id` reads, so never leave it out. The writer
+  never picks which files of a folder matter, and the loader knows nothing of folders: it fills the slot with
+  `root / path` either way. A file entry is written as it always was (`tests/test_model_package.py`, the
+  "weights entry that is a FOLDER" block; `::test_the_package_file_names_each_file_with_its_digest`).
 - `ModelPackage` loads `{include: [graph], <slot>: <weights>, **overrides}` through `confluid.load`:
   the one document-order rule, overrides last. Never a precedence or a spelling of its own
   (`::test_overrides_are_applied_last`, `::test_an_override_naming_an_included_block_reaches_it`).

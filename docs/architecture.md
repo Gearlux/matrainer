@@ -1289,6 +1289,22 @@ The trimmed flow comes from the one request (`package_request`), settled by conf
 loading rule is still written once. You may not give the reading op the whole flow again, nor build the graph to
 answer a question the markers answer.
 
+**Amendment (2026-11-28): a weights entry may be a folder.** Some libraries keep a model as several files read
+from ONE folder: a `transformers` checkpoint is `config.json`, the weights and the image processor's settings,
+and `from_pretrained` takes the folder. The writer took files only: handed that folder it answered that the
+weights "do not exist", and handed the weights file alone it wrote a package that could not run (the slot of
+such a model wants the folder). A package whose entry was edited by hand to the folder ran, gradients included
+— the loader fills a slot with `root / path` and never asked what is there. So only the writer changed: a
+folder is copied whole (links followed: a download cache keeps a model's folder as links into its blobs), and
+its entry carries what a file's does plus the list of its files. Its `sha256` is the digest of that listing,
+one `<sha256>  <path>` line a file in path order, because the space id reads that one key: two packages of the
+same folder are one space, and a changed processor setting is another. Rejected: a list of the file names that
+matter, kept per library — the writer would have to follow every library's layout, and the folder its user
+names is already the answer; and one slot per file, which no folder-reading library can be handed. What must
+hold: a file entry byte for byte as before, the loader untouched, the format number unchanged (a reader of
+format 1 runs a folder package as it is). Pins: `tests/test_model_package.py`, the "weights entry that is a
+FOLDER" block.
+
 ---
 
 ## 14. A resilient wrapper, not a resilient backend (2026-10-13)
