@@ -1248,6 +1248,27 @@ is a compiler's own folder under `<package>/compiled/<name>/` by default; `Packa
 package deletes it, which is right — it was of the old weights — and this module never reads or writes
 that folder.
 
+**Amendment (2026-11-28): a step's role is its op.** A package's stages (`matrainer.model_stages`) name a
+top-level step and an entry, and a config typed all of them by hand although the graph already said three:
+the predict step reads `key`, writes `raw` and stamps `output`. The writer now reads those off the graph
+(`standard_stages`). The step's ROLE is not a new key of the graph — a `role:` on a step would be grammar every
+reader of a graph has to learn — but the op itself: the step whose op gives its model and runs it (`forward`,
+`loaded_model`; the test `AnalysisModel` already applies) is the network step. It is read from the document's
+markers, so writing a package still builds nothing, loads no weights and needs no class of the graph to be
+installed; a step whose class cannot be looked up simply has no role. What a config writes under `stages:` is
+laid over what was read, field by field, so it holds only what the graph cannot say:
+
+```yaml
+stages:
+  model_input: {type: Image, frame: record}          # step and entry: the predict step's `key`, one step up
+  feature_map: {step: detect, entry: feature_map, type: FeatureMap, frame: model, stride: 32}
+  output:      {frame: record}                       # step, entry, type and per: read off the predict step
+```
+
+A frame, the type of the network's input and a stage inside the network are never guessed, and a graph with no
+single predict step on the lineage of the step it returns gives nothing, without a refusal. You may add what
+another kind of step says about its prediction (`_PREDICTIONS`); you may not build the graph to read a role.
+
 ---
 
 ## 14. A resilient wrapper, not a resilient backend (2026-10-13)

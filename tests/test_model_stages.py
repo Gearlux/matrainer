@@ -7,11 +7,12 @@ stage returns says which steps ran. The second runs a real two-layer network thr
 
 import pickle
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, get_args
 
 import numpy as np
 import pytest
 from recordstream.items import Label
+from recordstream.ops.predict import PredictKind
 
 from matrainer.model_package import PackageModel, read_package
 from matrainer.model_stages import AnalysisModel, ModelStage, Stage, package_stages, stage_space_id
@@ -324,6 +325,171 @@ class TestTheNetworkStepAlone:
 def _write(source: Path, graph: str) -> Path:
     (source / "model.yaml").write_text(graph)
     return source / "model.yaml"
+
+
+class _Answers:
+    """Answers as a model of each kind does, in numpy: what a predict step of that kind makes its prediction from."""
+
+    def __init__(self, kind: str = "classification") -> None:
+        self.kind = kind
+
+    def __call__(self, batch: Any) -> Any:
+        if self.kind == "detection":
+            one = {"boxes": np.array([[0.0, 0.0, 2.0, 2.0]]), "scores": np.array([0.9]), "labels": np.array([1])}
+            return [dict(one) for _ in batch]
+        if self.kind == "classification":
+            return np.tile(np.array([[0.2, 0.8]]), (len(batch), 1))
+        return np.zeros((len(batch), 3, 4, 4))
+
+
+_KIND_GRAPH = """\
+flow:
+  prepare:
+    op: !class:recordstream.ops.structure.CopyField {{src: image, dst: model_input}}
+  network:
+    op: !class:recordstream.ops.predict.ModelPredict
+      model: !class:tests.test_model_stages._Answers {{kind: {kind}}}
+      kind: {kind}
+      key: model_input
+      output: predictions
+      raw: answer
+    from: prepare
+outputs: network
+"""
+
+_FINISH_STEP = """\
+  finish:
+    op: !class:recordstream.ops.structure.PutField {key: seen, value: 1}
+    from: network
+outputs: finish
+"""
+
+_PREDICT_STEP_IN_A_SUBGRAPH = """\
+flow:
+  inner:
+    op: !class:recordstream.flow.subgraph.Subgraph
+      steps:
+        network:
+          op: !class:recordstream.ops.predict.ModelPredict {key: image, output: predictions}
+      result: network
+outputs: inner
+"""
+
+_SECOND_PREDICT_STEP = """\
+  again:
+    op: !class:recordstream.ops.predict.ModelPredict {key: model_input, output: more}
+    from: network
+outputs: again
+"""
+
+
+class TestTheStandardStagesAreReadOffThePredictStep:
+    def _written(self, source: Path, out: Path, graph: str = _TORCH_GRAPH, stages: Any = None) -> str:
+        return PackageModel(graph=str(_write(source, graph)), output_dir=str(out), stages=stages).run()
+
+    def test_a_graph_with_a_predict_step_needs_no_stages_written(self, source: Path, tmp_path: Path) -> None:
+        stages = package_stages(self._written(source, tmp_path / "pkg"))
+        assert stages == {
+            "model_input": Stage("model_input", "prepare", "model_input"),
+            "model_output": Stage("model_output", "network", "logits"),
+            "output": Stage("output", "network", "predictions", type="Label"),
+        }
+        assert list(stages) == ["model_input", "model_output", "output"]
+
+    def test_the_stages_it_writes_are_the_ones_the_graph_gives(self, source: Path, tmp_path: Path) -> None:
+        torch = pytest.importorskip("torch")
+        model = AnalysisModel(self._written(source, tmp_path / "pkg"))
+        record = {"image": torch.full((2, 3), 1.0)}
+        assert model.transform(record, to="model_input") is record["image"]
+        logits = model.transform(record, to="model_output")
+        assert logits.shape == (2,) and model.transform(record).value == int(np.argmax(logits))
+        assert model.gradient_paths() == [("model_input", "model_output")]
+
+    def test_what_is_written_wins_field_by_field(self, source: Path, tmp_path: Path) -> None:
+        written = {
+            "output": {"frame": "record"},
+            "latent": {"step": "network", "entry": "latent", "type": "Embedding"},
+            "model_input": {"type": "Image", "frame": "model"},
+        }
+        stages = package_stages(self._written(source, tmp_path / "pkg", stages=written))
+        assert stages["model_input"] == Stage("model_input", "prepare", "model_input", type="Image", frame="model")
+        assert stages["output"] == Stage("output", "network", "predictions", type="Label", frame="record")
+        assert stages["model_output"] == Stage("model_output", "network", "logits")
+        # The package file lists them as a record meets them, whatever order they were written in.
+        assert list(stages) == ["model_input", "latent", "model_output", "output"]
+
+    def test_a_stage_written_whole_is_written_as_it_was(self, source: Path, tmp_path: Path) -> None:
+        path = self._written(source, tmp_path / "pkg", stages=_NETWORK_STAGES)
+        block = read_package(path)["stages"]
+        assert block == {name: {**stage, "per": "record"} for name, stage in _NETWORK_STAGES.items()}
+        assert list(block) == list(_NETWORK_STAGES)
+
+        elsewhere = {"output": {"step": "prepare", "entry": "model_input", "type": "Image", "per": "window"}}
+        moved = package_stages(self._written(source, tmp_path / "moved", stages=elsewhere))
+        assert moved["output"] == Stage("output", "prepare", "model_input", type="Image", per="window")
+
+    def test_the_steps_kind_says_what_its_prediction_is(self, source: Path, tmp_path: Path) -> None:
+        # kind -> the prediction's entry and type, what one record gives there, the raw output's type.
+        expected = {
+            "classification": ("predictions", "Label", "record", ""),
+            "detection": ("predictions", "Boxes", "detection", "Boxes"),
+            "segmentation": ("predictions_mask", "Mask", "record", ""),
+            "restoration": ("predictions", "Image", "record", ""),
+        }
+        assert set(expected) == set(get_args(PredictKind))
+        for kind, (entry, type_, per, raw_type) in expected.items():
+            path = self._written(source, tmp_path / kind, _KIND_GRAPH.format(kind=kind))
+            stages = package_stages(path)
+            assert stages["output"] == Stage("output", "network", entry, type=type_, per=per)
+            assert stages["model_output"] == Stage("model_output", "network", "answer", type=raw_type, per=per)
+            # The entry it names is the one a step of that kind writes: reading the stage finds it.
+            read = ModelStage(path=path, to="output")({"image": np.zeros((4, 4, 3), dtype=np.float32)})
+            assert read is not None and entry in read
+
+    def test_a_step_after_the_predict_step_holds_the_output(self, source: Path, tmp_path: Path) -> None:
+        graph = _TORCH_GRAPH.replace("outputs: network\n", _FINISH_STEP)
+        stages = package_stages(self._written(source, tmp_path / "pkg", graph))
+        assert stages["output"] == Stage("output", "finish", "predictions", type="Label")
+        assert stages["model_output"].step == "network" and stages["model_input"].step == "prepare"
+
+    def test_what_the_graph_does_not_say_is_not_written(self, source: Path, tmp_path: Path) -> None:
+        no_raw = _TORCH_GRAPH.replace("      raw: logits\n", "")
+        assert list(package_stages(self._written(source, tmp_path / "raw", no_raw))) == ["model_input", "output"]
+
+        first = _TORCH_GRAPH.replace("    from: prepare\n", "")
+        first = "flow:\n" + first[first.index("  network:") :]  # the predict step reads the record it is handed
+        assert list(package_stages(self._written(source, tmp_path / "first", first))) == ["model_output", "output"]
+
+        referred = "entry: model_input\n" + _TORCH_GRAPH.replace("key: model_input", "key: !ref:entry")
+        assert list(package_stages(self._written(source, tmp_path / "ref", referred))) == ["model_output", "output"]
+
+    def test_a_graph_that_names_no_single_predict_step_gets_no_stages(self, source: Path, tmp_path: Path) -> None:
+        two = _TORCH_GRAPH.replace("outputs: network\n", _SECOND_PREDICT_STEP)
+        aside = _TORCH_GRAPH.replace("outputs: network", "outputs: prepare")  # the predict step is a side branch
+        unknown = _GRAPH.replace(
+            "recordstream.ops.structure.PutField {key: weights", "not.installed.Thing {key: weights"
+        )
+        several = _TORCH_GRAPH.replace("outputs: network", "outputs: [prepare, network]")
+        broken = _TORCH_GRAPH.replace("from: prepare", "from: nowhere")  # refused when the package first runs
+        graphs = {"two": two, "aside": aside, "unknown": unknown, "several": several, "broken": broken}
+        graphs["inside"] = _PREDICT_STEP_IN_A_SUBGRAPH  # a stage is a TOP-LEVEL step
+        for name, graph in graphs.items():
+            path = self._written(source, tmp_path / name, graph)
+            assert "stages" not in read_package(path) and package_stages(path) == {}
+
+    def test_a_step_of_a_class_that_is_not_installed_has_no_role_and_the_rest_is_read(
+        self, source: Path, tmp_path: Path
+    ) -> None:
+        graph = _TORCH_GRAPH.replace("recordstream.ops.structure.CopyField", "not.installed.Thing")
+        stages = package_stages(self._written(source, tmp_path / "pkg", graph))
+        assert stages["model_input"] == Stage("model_input", "prepare", "model_input")
+
+    def test_a_written_stage_the_graph_cannot_give_is_still_refused(self, source: Path, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="stage 'output' names the step 'nowhere'"):
+            self._written(source, tmp_path / "pkg", stages={"output": {"step": "nowhere"}})
+        with pytest.raises(ValueError, match="stage 'latent' names the step ''"):
+            self._written(source, tmp_path / "pkg", stages={"latent": {"type": "Embedding"}})
+        assert not (tmp_path / "pkg").exists()
 
 
 class TestPoolBoxesGivesEachBoxAVector:

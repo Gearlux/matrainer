@@ -72,36 +72,9 @@ inside it, or what the network answered before that was turned into the caller's
 what the model saw, not a second copy of the preprocessing. A package's graph already holds all of it as named
 steps and record entries, so a **stage** only names one: the step, the entry there, and what the entry is.
 
-Declare the stages when the package is written:
-
-```yaml
-runnable: !class:matrainer.model_package.PackageModel
-  graph: config/model.yaml
-  weights: {flow.network.op.model.checkpoint_path: runs/a/best.ckpt}
-  output_dir: ./runs/a/package
-  stages:
-    model_input:  {step: prepare, entry: model_input, type: Image, frame: model}
-    latent:       {step: network, entry: latent, type: Embedding}
-    model_output: {step: network, entry: logits, type: Logits}
-    output:       {step: network, entry: predictions, type: Label, frame: record}
-```
-
-| Stage | What it is |
-| --- | --- |
-| `model_input` | what the network is given, after every preprocessing step |
-| `latent` | one feature vector per record, from inside the network |
-| `feature_map` | a spatial map from inside the network (say its `stride`) |
-| `model_output` | what the network answers, before postprocessing |
-| `output` | the prediction — the one stage every staged package declares |
-
-A package may declare stages of its own beside these. Each stage names a top-level step of the graph and an
-entry; `type`, `frame` (`record` or `model`) and `per` (what one record gives there: `record`, or what there are
-several of) are for the reader, and anything else written (a `stride`) is kept. A stage naming a step the graph
-does not have is refused when the package is written.
-
-The entries inside the network come from the predict step. recordstream's `ModelPredict` takes `taps` — record
-entry to the dotted path of a module inside the model, whose output is written under that entry — and `raw`, the
-entry the raw output is written under:
+The stages are written into the package file when the package is written, and three of them are read off the
+graph. A step's role is its op: the step whose op runs the model (recordstream's `ModelPredict`) is the network
+step, and its own settings name the entries.
 
 ```yaml
 flow:
@@ -110,13 +83,72 @@ flow:
   network:
     op: !class:recordstream.ops.predict.ModelPredict
       model: !class:mypackage.Classifier {checkpoint_path: ""}
-      key: model_input
-      output: predictions
-      raw: logits
+      key: model_input           # model_input: this entry, at the step this one reads
+      raw: logits                # model_output: this entry, at this step
+      output: predictions        # output: this entry, at the step the graph returns
       taps: {latent: backbone.global_pool}
     from: prepare
 outputs: network
 ```
+
+Written as a package by a config that names no stages, this graph gives:
+
+```yaml
+stages:
+  model_input:  {step: prepare, entry: model_input, per: record}
+  model_output: {step: network, entry: logits, per: record}
+  output:       {step: network, entry: predictions, type: Label, per: record}
+```
+
+Under `stages:` a config writes only what the graph cannot say — a stage's frame, a type, a stage inside the
+network:
+
+```yaml
+runnable: !class:matrainer.model_package.PackageModel
+  graph: config/model.yaml
+  weights: {flow.network.op.model.checkpoint_path: runs/a/best.ckpt}
+  output_dir: ./runs/a/package
+  stages:
+    model_input:  {type: Image, frame: model}
+    latent:       {step: network, entry: latent, type: Embedding}
+    model_output: {type: Logits}
+    output:       {frame: record}
+```
+
+What is written wins, field by field: `model_input` above keeps the step and the entry the graph gives and gains
+its type and frame, and a stage written with a `step` and an `entry` of its own is taken as written.
+
+| Stage | What it is | Read off the graph |
+| --- | --- | --- |
+| `model_input` | what the network is given, after every preprocessing step | the predict step's `key`, at the step it reads |
+| `latent` | one feature vector per record, from inside the network | no: write it |
+| `feature_map` | a spatial map from inside the network (say its `stride`) | no: write it |
+| `model_output` | what the network answers, before postprocessing | the predict step's `raw`, when it has one |
+| `output` | the prediction — the one stage every staged package declares | the predict step's `output`, at the step the graph returns |
+
+The predict step's `kind` gives `type` and `per` where it fixes them:
+
+| `kind` | `output` | `model_output` |
+| --- | --- | --- |
+| `classification` | `type: Label` | |
+| `detection` | `type: Boxes`, `per: detection` | `type: Boxes`, `per: detection` |
+| `segmentation` | `type: Mask`, the entry `<output>_mask` | |
+| `restoration` | `type: Image` | |
+
+A package may declare stages of its own beside these. Each stage names a top-level step of the graph and an
+entry; `type`, `frame` (`record` or `model`) and `per` (what one record gives there: `record`, or what there are
+several of) are for the reader, and anything else written (a `stride`) is kept. A stage naming a step the graph
+does not have, and stages without an `output`, are refused when the package is written. The package file lists
+the stages in the order a record meets them.
+
+Nothing is read off a graph whose returned step has no predict step before it, has several, or holds it inside a
+subgraph: write each stage whole, `step` and `entry` included. The same goes for one stage whose entry the graph
+names through a reference (`key: !ref:…`). A graph with no predict step and a config with no `stages:` give a
+package without stages.
+
+The entries inside the network come from the predict step. recordstream's `ModelPredict` takes `taps` — record
+entry to the dotted path of a module inside the model, whose output is written under that entry — and `raw`, the
+entry the raw output is written under, as the graph above does.
 
 Reading a stage is running the package's own graph up to that step — the steps inference runs, and no others:
 

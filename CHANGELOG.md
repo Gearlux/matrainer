@@ -13,6 +13,10 @@ All notable changes to this project are documented here. The format follows
   `AnalysisModel(path)` does the same from Python (`stages()`, `transform(records, to=)`); `stage_space_id` names
   the space a stage's data is in, equal for two packages exactly when the steps up to the stage, their settings and
   their weights are (`matrainer.model_stages`).
+- **The standard stages are read off the graph** — `PackageModel` writes `model_input`, `model_output` and
+  `output` from the graph's predict step (the entries its `key`, `raw` and `output` name; `type` and `per` from
+  its `kind`), so `stages:` holds only what the graph cannot say — a frame, a type, a stage inside the network —
+  and a written field wins (`standard_stages`, `complete_stages`).
 - **The network step alone, with gradients** — `AnalysisModel.forward(x, from_=, to=)` runs a package's network step
   on a batch and returns the model's own tensors for a stage it gives (its raw output or a tap), graph kept, so the
   result can be differentiated with respect to the batch; `gradient_paths()` lists the `(from, to)` pairs it runs,

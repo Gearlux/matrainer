@@ -173,7 +173,13 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   (`::test_load_package_graph_gives_the_graph_the_op_runs`, `::test_load_package_graph_names_its_caller_in_a_refusal`).
 - Stages (`matrainer.model_stages`, `tests/test_model_stages.py`): a stage is a top-level step of the package's graph plus
   an entry, declared under `stages:` of the package file by `PackageModel(stages=)`; `output` is the one mandatory
-  stage. `ModelStage` reads one by running the package's OWN graph up to the stage's step (through
+  stage. The writer reads `model_input`, `model_output` and `output` off the graph's predict step
+  (`standard_stages`: a step's role is its op — the one with `forward` and `loaded_model` on the lineage of the
+  returned step — and its `key` / `raw` / `output` / `kind` name the entries, type and `per`), from the document's
+  MARKERS: never a built graph, a loaded weight or a `role:` key in the graph. A written field wins, field by
+  field (`complete_stages`); a `frame`, the input's type and a tap's stage are never guessed; no single predict
+  step = nothing read, never a refusal (`::TestTheStandardStagesAreReadOffThePredictStep`).
+- `ModelStage` reads a stage by running the package's OWN graph up to the stage's step (through
   `load_package_graph`) — never a second copy of a preprocessing or a hook of its own; an entry inside the network is
   the predict step's (`ModelPredict(taps=, raw=)`). `stage_space_id` hashes the stage's lineage as markers, the weights
   by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step after the stage never changes it.

@@ -8,6 +8,8 @@ graph up to that step — the same steps inference runs, so an analysis looks at
 
 * :class:`Stage` and :func:`package_stages` — the stages a package declares (``stages:`` of its package file,
   written by :class:`~matrainer.model_package.PackageModel`);
+* :func:`standard_stages` and :func:`complete_stages` — the three standard stages read off the graph's predict
+  step, so a config writes only what the graph cannot say;
 * :class:`ModelStage` — the op that takes a record to a stage, one step in any graph or stream;
 * :func:`stage_space_id` — a name for the *space* a stage's data is in: equal for two packages exactly when the
   steps up to the stage, their settings and their weights are equal, so their data may be compared;
@@ -20,15 +22,18 @@ A stage's entry inside the network (a latent, a feature map) is written by the p
 
 import copy
 import hashlib
+import inspect
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union, get_args
+from typing import Any, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union, get_args
 
 import confluid
 import numpy as np
 from confluid import configurable
 from confluid.fluid import Fluid
+from confluid.registry import resolve_class
 from loggair import get_logger
+from recordstream.flow import FlowStep, parse_flow
 from recordstream.flow.subgraph import Subgraph
 from recordstream.frames import RECORD_FRAME, frames_of, map_boxes
 from recordstream.items import Boxes, Record
@@ -57,8 +62,10 @@ __all__ = [
     "PoolBoxes",
     "Stage",
     "check_stages",
+    "complete_stages",
     "package_stages",
     "stage_space_id",
+    "standard_stages",
 ]
 
 
@@ -134,6 +141,142 @@ def check_stages(stages: Optional[Mapping[str, Any]], steps: Sequence[str], *, o
     if OUTPUT_STAGE not in found:
         raise ValueError(f"{owner}: the stages {list(found)} lack {OUTPUT_STAGE!r} — every staged package has one")
     return found
+
+
+class _Prediction(NamedTuple):
+    """What a predict step of one kind writes: its prediction's item type, what the step appends to ``output`` for
+    the prediction's entry, what one record gives there, and its raw output's item type where the kind fixes one."""
+
+    type: str
+    suffix: str
+    per: str
+    raw_type: str
+
+
+#: Per ``kind`` of predict step (recordstream's ``ModelPredict``). A step of another kind says none of it.
+_PREDICTIONS: Dict[str, _Prediction] = {
+    "classification": _Prediction("Label", "", "record", ""),
+    "detection": _Prediction("Boxes", "", "detection", "Boxes"),
+    "segmentation": _Prediction("Mask", "_mask", "record", ""),
+    "restoration": _Prediction("Image", "", "record", ""),
+}
+
+
+def _runs_a_model(op: Any) -> bool:
+    """Whether ``op`` — a step's op, or its class — is a network step: one that gives its model (``loaded_model``)
+    and runs it on a batch (``forward``), as recordstream's ``ModelPredict`` does."""
+    return callable(getattr(op, "forward", None)) and callable(getattr(op, "loaded_model", None))
+
+
+def _setting(marker: Fluid, cls: Any, name: str) -> str:
+    """A text setting of a step's op as the graph writes it: the marker's value, else the constructor's default.
+    Blank for a value that is no text there (a reference to another key, not yet read)."""
+    parameter = inspect.signature(cls).parameters.get(name)
+    value = marker.kwargs.get(name, parameter.default if parameter is not None else "")
+    return value if isinstance(value, str) else ""
+
+
+def _source_step(steps: Sequence[FlowStep], place: int) -> Optional[str]:
+    """The step whose record step ``place`` is handed: its ``from:`` step, else the step before it; ``None`` for a
+    first step, which is handed the record itself."""
+    return steps[place].from_ or (steps[place - 1].name if place else None)
+
+
+def standard_stages(flow: Any, outputs: Any = "") -> Dict[str, Dict[str, Any]]:
+    """The standard stages a graph's predict step gives, read off the graph as written.
+
+    A step's role is its op: the step whose op runs a model (it has ``forward`` and ``loaded_model``, as
+    recordstream's ``ModelPredict`` does) is the network step, the steps before it prepare its input and the
+    steps after it finish its answer. From that one step:
+
+    * ``model_input`` — the entry it reads (``key``), at the step it reads it from;
+    * ``model_output`` — the entry of its raw output (``raw``), at the step itself, when it writes one;
+    * ``output`` — the entry of its prediction (``output``), at the step the graph returns.
+
+    ``type`` and ``per`` are given where the step's ``kind`` fixes them (a detection's ``Boxes``, one row per
+    ``detection``). The graph does not say a stage's ``frame``, nor what the network's input is.
+
+    Nothing is built and no weights are read: the ops are the document's markers, their classes looked up. A
+    graph whose returned step has no network step on its lineage, or several, gives no stages; so does a graph
+    that cannot be parsed, which the package's first run refuses in its own words.
+
+    Args:
+        flow: The graph's ``flow:`` mapping, its ops unbuilt (``confluid.load(..., until="document")``).
+        outputs: The graph's ``outputs:`` — the step it returns; blank = its last step.
+
+    Example::
+
+        document = confluid.load("config/model.yaml", until="document")
+        standard_stages(document["flow"], document["outputs"])["model_input"]    # {'step': 'prepare', 'entry': …}
+    """
+    if isinstance(outputs, (list, tuple)):
+        if len(outputs) != 1:
+            return {}
+        outputs = outputs[0]
+    try:
+        steps, result = parse_flow(flow, str(outputs or ""), build=False)
+    except (TypeError, ValueError) as refusal:
+        logger.debug(f"standard_stages: the graph cannot be parsed, so no stage is read off it ({refusal})")
+        return {}
+    places = {step.name: place for place, step in enumerate(steps)}
+    lineage: Set[str] = set()
+    pending = [result]
+    while pending:
+        name = pending.pop()
+        if name not in lineage:
+            lineage.add(name)
+            source = _source_step(steps, places[name])
+            pending += ([source] if source else []) + list(steps[places[name]].merge_from)
+    networks: List[Tuple[str, Fluid, Any]] = []  # the step, its op's marker, the op's class
+    for step in steps:
+        marker = step.op
+        if step.name in lineage and isinstance(marker, Fluid):
+            cls = resolve_class(marker.target)
+            if _runs_a_model(cls):
+                networks.append((step.name, marker, cls))
+    if len(networks) != 1:
+        return {}
+    network, marker, cls = networks[0]
+    prediction = _PREDICTIONS.get(_setting(marker, cls, "kind"), _Prediction("", "", "record", ""))
+    found: Dict[str, Dict[str, Any]] = {}
+    read, key = _source_step(steps, places[network]), _setting(marker, cls, "key")
+    if read and key:
+        found["model_input"] = {"step": read, "entry": key}
+    raw = _setting(marker, cls, "raw")
+    if raw:
+        found["model_output"] = {"step": network, "entry": raw, "type": prediction.raw_type, "per": prediction.per}
+    output = _setting(marker, cls, "output")
+    if output:
+        entry = output + prediction.suffix
+        found[OUTPUT_STAGE] = {"step": result, "entry": entry, "type": prediction.type, "per": prediction.per}
+    return found
+
+
+def complete_stages(stages: Optional[Mapping[str, Any]], flow: Any, outputs: Any = "") -> Dict[str, Any]:
+    """``stages`` as a config writes them, completed from the graph it is written for.
+
+    Each standard stage the graph's predict step gives (:func:`standard_stages`) with the written fields laid over
+    it — what is written wins, field by field — and every other written stage as it is. They come in the order a
+    record meets them: the standard names first (:data:`STANDARD_STAGES`), the package's own after, as written.
+
+    Args:
+        stages: Stage name -> the fields the config writes; ``None`` or empty = none written.
+        flow: The graph's ``flow:`` mapping, its ops unbuilt.
+        outputs: The graph's ``outputs:``.
+
+    Example::
+
+        complete_stages({"model_input": {"type": "Image"}}, document["flow"], document["outputs"])
+        # {'model_input': {'step': 'prepare', 'entry': 'model_input', 'type': 'Image'}, 'output': {…}}
+    """
+    found: Dict[str, Any] = dict(standard_stages(flow, outputs))
+    for name, written in (stages or {}).items():
+        read = found.get(str(name))
+        if isinstance(read, dict) and isinstance(written, Mapping):
+            written = {**read, **written}
+        found[str(name)] = written
+    order = {name: place for place, name in enumerate(STANDARD_STAGES)}
+    return dict(sorted(found.items(), key=lambda stage: order.get(stage[0], len(order))))
 
 
 def package_stages(path: str) -> Dict[str, Stage]:
@@ -327,7 +470,7 @@ class AnalysisModel:
         (``loaded_model``) and runs it on a batch (``forward``), as recordstream's ``ModelPredict`` does."""
         inner, stage = self._op(to)._ready()
         op = next((step.op for step in inner.flow_steps if step.name == stage.step), None)
-        if not callable(getattr(op, "forward", None)) or not callable(getattr(op, "loaded_model", None)):
+        if not _runs_a_model(op):
             raise ValueError(
                 f"{owner}: stage {to!r} of {self.path} is written by step {stage.step!r}, a "
                 f"{type(op).__name__}, which holds no network — only a network step (ModelPredict) has one. "

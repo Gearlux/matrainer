@@ -239,7 +239,10 @@ class PackageModel:
             package file; empty = the package names none.
         description: One line saying what the model is, for a reader of the package file.
         stages: The named points of the graph an analysis may read: stage name -> ``{step, entry, type, frame,
-            per}`` (``matrainer.model_stages``). Empty = the package declares none.
+            per}`` (``matrainer.model_stages``). The standard three (``model_input``, ``model_output``,
+            ``output``) are read off the graph's predict step, so only what the graph cannot say is written
+            here — a stage's ``frame``, a ``type``, a stage inside the network — and a written field wins.
+            Empty = the stages the graph gives; none for a graph without a predict step.
 
     Example::
 
@@ -297,9 +300,10 @@ class PackageModel:
         document, paths = confluid.load(str(entry), until="document", return_paths=True)
         if not isinstance(document, dict) or "flow" not in document:
             raise ValueError(f"PackageModel: the graph {entry} has no `flow:` — a package runs a flow graph")
-        from matrainer.model_stages import check_stages
+        from matrainer.model_stages import check_stages, complete_stages
 
-        stages = check_stages(self.stages, [str(name) for name in document["flow"]], owner="PackageModel")
+        declared = complete_stages(self.stages, document["flow"], document.get("outputs") or "")
+        stages = check_stages(declared, [str(name) for name in document["flow"]], owner="PackageModel")
 
         staging = out.with_name(out.name + ".partial")
         if staging.exists():
