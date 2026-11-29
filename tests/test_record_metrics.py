@@ -36,6 +36,7 @@ from matrainer.record_metrics import (
     RecordMetric,
     folded,
     kept_rows,
+    kept_truth_metrics,
     list_metrics,
     metric_needs,
     offered_metrics,
@@ -458,6 +459,82 @@ class TestTheValueOverAnAppsKeptRecords:
         assert folded(WithAList(), [{"detections": 3}, {"detections": 1}]) == [
             {"metric": "WithAList", "name": "most", "value": 3.0, "records": 2}
         ]
+
+
+# ---------------------------------------------------------------------------
+# A metric that reads the truth, inside an op that keeps what its ops computed
+# ---------------------------------------------------------------------------
+class Grouped:
+    """An op that holds other ops and keeps nothing of what they compute."""
+
+    def __init__(self, ops: List[Any]) -> None:
+        self.ops = list(ops)
+
+
+def _keeping(*ops: Any) -> Derive:
+    """A ``Derive`` over ``ops``: it runs them once per record and reads their answers from its store after."""
+    return Derive(ops=list(ops), outputs=["small_objects"], store=DerivedStore(root="never-opened"))
+
+
+class TestATruthReadingMetricInsideAKeepingOp:
+    """A ``Derive`` runs its ops once per record and reads what they wrote from its store from then on. A metric
+    that reads the truth inside one is not run again when the truth changes: with record b's box moved onto its
+    detection the kept rows still fold to 0.6 where the annotations give 0.8. An app whose annotations can be
+    edited asks which metrics of a graph sit so, and refuses the graph."""
+
+    def test_the_metric_the_entry_it_reads_the_truth_from_and_the_keeping_op_are_named(self) -> None:
+        (found,) = kept_truth_metrics([_keeping(CannedDetector(), SmallObjectRecall())])
+        assert (found["metric"], found["target"], found["keeper"]) == ("SmallObjectRecall", "target", "Derive")
+
+    def test_the_reason_says_what_to_do(self) -> None:
+        (found,) = kept_truth_metrics([_keeping(CannedDetector(), SmallObjectRecall())])
+        assert found["why"] == (
+            "SmallObjectRecall reads the annotations (target) and sits inside a Derive, which would keep its "
+            "numbers past an annotation edit. Keep the model's answer in the Derive and put SmallObjectRecall "
+            "after it."
+        )
+
+    def test_a_metric_after_the_keeping_op_is_not_named(self) -> None:
+        """The layout that follows an edit: the model's answer is kept, the metric is computed from it."""
+        model = Derive(ops=[CannedDetector()], outputs=["predictions"], store=DerivedStore(root="never-opened"))
+        assert kept_truth_metrics([model, SmallObjectRecall()]) == []
+
+    def test_the_model_kept_inside_the_metrics_own_keeping_op_names_the_metric(self) -> None:
+        """Two of them nested: the inner keeps the predictions, the outer the metric's rows."""
+        model = Derive(ops=[CannedDetector()], outputs=["predictions"], store=DerivedStore(root="never-opened"))
+        assert [found["metric"] for found in kept_truth_metrics([_keeping(model, SmallObjectRecall())])] == [
+            "SmallObjectRecall"
+        ]
+
+    def test_at_any_depth(self) -> None:
+        inside_a_group = [_keeping(CannedDetector(), Grouped([SmallObjectRecall()]))]
+        a_group_around = [Grouped([_keeping(CannedDetector(), SmallObjectRecall())])]
+        for graph in (inside_a_group, a_group_around):
+            assert [(found["metric"], found["keeper"]) for found in kept_truth_metrics(graph)] == [
+                ("SmallObjectRecall", "Derive")
+            ]
+
+    def test_the_entry_is_the_one_the_metric_reads_through_keys(self) -> None:
+        (found,) = kept_truth_metrics([_keeping(SmallObjectRecall(keys={"target": "annotated"}))])
+        assert found["target"] == "annotated"
+        assert "reads the annotations (annotated)" in found["why"]
+
+    def test_a_metric_that_reads_no_truth_is_not_named(self) -> None:
+        """How many detections a record got depends on the record alone: keeping it is right."""
+        assert kept_truth_metrics([_keeping(CannedDetector(), OnlyPredictions())]) == []
+
+    def test_an_op_that_holds_ops_and_keeps_nothing_names_none(self) -> None:
+        assert kept_truth_metrics([Grouped([CannedDetector(), SmallObjectRecall()])]) == []
+
+    def test_a_graph_without_a_metric_and_a_metric_alone_name_none(self) -> None:
+        assert kept_truth_metrics([]) == []
+        assert kept_truth_metrics([_keeping(CannedDetector()), "not an op", None]) == []
+        assert kept_truth_metrics(SmallObjectRecall()) == []
+
+    def test_every_metric_kept_is_named_in_the_graphs_order(self) -> None:
+        stricter = SmallObjectRecall(iou=0.95, keys={"target": "annotated"})
+        graph = [_keeping(CannedDetector(), SmallObjectRecall(), OnlyPredictions(), stricter)]
+        assert [found["target"] for found in kept_truth_metrics(graph)] == ["target", "annotated"]
 
 
 # ---------------------------------------------------------------------------

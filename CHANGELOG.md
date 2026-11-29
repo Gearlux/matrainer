@@ -49,6 +49,10 @@ All notable changes to this project are documented here. The format follows
 - **`matrainer.record_metrics.folded(ops, records)`** — the value of every record metric of a graph over the
   records an app keeps (the numbers its filter and sort already read): what a list shows for the records a filter
   keeps, with how many records it was folded over. No record is read and no model runs.
+- **`matrainer.record_metrics.kept_truth_metrics(ops)`** — the record metrics of a graph that read the annotations
+  from inside a `Derive`, each with the reason in words. A kept row does not follow an edited annotation, so an app
+  whose annotations can change refuses such a graph; the page shows the layout that follows an edit (the model's
+  answer kept, the metric computed from it).
 
 ## [0.1.0a3] — 2026-11-26
 

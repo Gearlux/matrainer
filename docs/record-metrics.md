@@ -2,7 +2,7 @@
 
 A metric your project or your workspace defines itself: a row per record, a fold over any set of rows, the rows kept by record id, and the same definition scored in a training loop.
 
-Runnable twin: [`examples/record_metrics.py`](../examples/record_metrics.py) — three records scored by hand, a slice folded from kept rows without running the model, and the metric in a torchmetrics collection.
+Runnable twin: [`examples/record_metrics.py`](../examples/record_metrics.py) — three records scored by hand, a slice folded from kept rows without running the model, an edited annotation, and the metric in a torchmetrics collection.
 
 ## A row per record, a fold over rows (`matrainer.record_metrics`, no extra needed)
 
@@ -145,6 +145,10 @@ ops:
 
 The records must carry their id (read the dataset through recordstream's `IdentifiedSource`).
 
+This layout keeps the metric's rows as well as the predictions. Use it for a run over annotations that do not
+change while the store lives, an evaluation. Where annotations are edited, see
+[Where the annotations change](#where-the-annotations-change).
+
 | what is run | the model runs | what happens |
 | --- | --- | --- |
 | the records, a first time | once per record | predictions and rows are kept |
@@ -189,10 +193,58 @@ same store therefore share its rows: the second runs the wrapped ops on no recor
 Keep there what depends on the record alone, because a kept row is never computed again:
 
 - The model's answer (the inner `Derive` above) is safe to share.
-- A metric's numbers also depend on the truth. Keep them where the truth does not change; where annotations are
-  edited, put the metric after the `Derive`, so it is computed from the kept answer and the truth of the moment.
+- A metric's numbers also depend on the truth: see [Where the annotations change](#where-the-annotations-change).
 - A step whose settings are changed after its first record keeps its rows under the first settings' name: wrap
   only steps whose settings stay as the graph wrote them.
+
+### Where the annotations change
+
+A kept row is found by what computed it and by the record's id. An edited annotation changes neither, so a
+metric's row kept in the store is read again as it was. Measured on the three records above (2026-11-28), after
+record b's box was moved onto its detection:
+
+| the metric sits | value before the edit | value after it |
+| --- | --- | --- |
+| inside the `Derive`, its rows kept | 0.6 | 0.6 |
+| after the `Derive`, computed from the kept predictions | 0.6 | 0.8 |
+
+So where annotations are edited, keep the model's answer and compute the metric from it:
+
+```yaml
+ops:
+  - !class:recordstream.ops.derive.Derive          # the model's answer: kept
+    store: !ref:store
+    outputs: [predictions]
+    files: [runs/package/weights/model.pt]
+    ops:
+      - !class:matrainer.model_package.ModelPackage {path: runs/package}
+  - !class:myproject.metrics.SmallObjectRecall {max_side: 32}    # computed each time; no model runs
+```
+
+No time is lost by it: over 5000 records of 20 detections and 8 annotations each, the metric took 54 µs a record
+to compute and 21 µs to read back from the store (measured 2026-11-28).
+
+Two programs may also hold two versions of one record's annotations at once — an edit on screen in one, the saved
+file in the other. The kept answer of the model serves both; each computes its own score.
+
+An app whose annotations can be edited asks which metrics of a graph would be kept, and refuses the graph with
+the answer's words:
+
+```python
+from matrainer.record_metrics import kept_truth_metrics
+
+kept_truth_metrics(graph_ops)
+# [{'metric': 'SmallObjectRecall', 'target': 'target', 'keeper': 'Derive',
+#   'why': "SmallObjectRecall reads the annotations (target) and sits inside a Derive, which would keep its
+#           numbers past an annotation edit. Keep the model's answer in the Derive and put SmallObjectRecall
+#           after it."}]
+```
+
+- A keeping op is known by its shape: it holds an `ops` list and a `store`. A metric inside it is found at any
+  depth.
+- `target` is the record entry the metric reads its truth from, through `keys`.
+- A metric that declares no `target` is not listed: its numbers depend on the record alone.
+- An op that is no record metric is not looked at. One that reads annotations inside a `Derive` is not caught.
 
 ## The value over the records an app keeps
 

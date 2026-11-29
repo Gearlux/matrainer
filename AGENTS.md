@@ -312,6 +312,13 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   graph it ran and the per-record numbers it already keeps — never a fold or a `keys` lookup of its own. A record
   without the numbers is left out and counted out (`records`); a value that is not finite is `None`, so the answer is
   JSON (`tests/test_record_metrics.py::TestTheValueOverAnAppsKeptRecords`).
+- A kept row is found by its producer and the record's id, so it does not follow an edited annotation (measured
+  2026-11-28: three kept rows folded to 0.6 where the edited annotations gave 0.8). An app whose annotations can
+  change asks `kept_truth_metrics(ops)` of the graph it is about to run — the metrics reading a `target` from inside
+  an op that keeps (an `ops` list and a `store`, by shape) — and refuses with its `why`; the words are written
+  here, once. Never a refusal inside `RecordMetric` or a setting on `Derive`: a run over annotations that do not
+  change keeps its rows as before (user choice 2026-11-28)
+  (`tests/test_record_metrics.py::TestATruthReadingMetricInsideAKeepingOp`).
 - `TorchRecordMetric` is a torchmetrics `Metric` written out in the slot's YAML: `build_metric_collection` and
   `MetricsSpec` do not know record metrics. Its rows are a plain list, not torchmetrics states, so it overrides
   `forward` (torchmetrics' own would drop the kept rows) and refuses an evaluation on several processes; a metric

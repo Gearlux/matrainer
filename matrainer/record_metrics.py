@@ -76,6 +76,7 @@ __all__ = [
     "declared_item",
     "folded",
     "kept_rows",
+    "kept_truth_metrics",
     "list_metrics",
     "metric_needs",
     "offered_metrics",
@@ -364,3 +365,55 @@ def folded(ops: Any, records: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any
                 }
             )
     return answers
+
+
+def _kept_in(ops: Any, keeper: str) -> List[Dict[str, str]]:
+    """:func:`kept_truth_metrics` below ``ops``; ``keeper`` is the class of the nearest keeping op around it."""
+    if isinstance(ops, RecordMetric):
+        if not keeper or TARGET not in {slot.name for slot in algorithm_spec(ops).inputs}:
+            return []
+        metric, entry = type(ops).__name__, str((ops.keys or {}).get(TARGET, TARGET))
+        why = (
+            f"{metric} reads the annotations ({entry}) and sits inside a {keeper}, which would keep its numbers "
+            f"past an annotation edit. Keep the model's answer in the {keeper} and put {metric} after it."
+        )
+        return [{"metric": metric, "target": entry, "keeper": keeper, "why": why}]
+    if isinstance(ops, (list, tuple)):
+        inner: Any = ops
+    else:
+        inner = getattr(ops, "ops", None)
+        if hasattr(ops, "store"):
+            keeper = type(ops).__name__
+    if not isinstance(inner, (list, tuple)):
+        return []
+    return [found for op in inner for found in _kept_in(op, keeper)]
+
+
+def kept_truth_metrics(ops: Any) -> List[Dict[str, str]]:
+    """The record metrics among ``ops`` that read a truth from INSIDE an op that keeps what its ops computed.
+
+    A keeping op (recordstream's ``Derive``) runs its ops once per record and reads their answers from a store
+    from then on, found by the record's id. A metric that reads the truth inside one is therefore not run again
+    when the truth changes: with one record's annotation corrected, three kept rows still folded to 0.6 where
+    the annotations gave 0.8 (measured 2026-11-28). The model's answer depends on the record alone, so it is
+    what belongs in the keeping op; the metric is computed from it, after.
+
+    An app whose annotations can be edited asks this of the graph it is about to run, and refuses the graph
+    with ``why``. A run over a dataset whose truth does not change (an evaluation) has no reason to ask.
+
+    Args:
+        ops: The ops of a graph, as built. A keeping op is known by shape — it holds an ``ops`` list and a
+            ``store`` — and a metric inside it is found at any depth of other ops' ``ops`` lists.
+
+    Returns:
+        One ``{"metric", "target", "keeper", "why"}`` dict per such metric, in the graph's order: the metric's
+        class name, the record entry it reads the truth from (through its ``keys``), the keeping op's class
+        name, and the refusal in words. A metric that declares no ``target``, and one after the keeping op,
+        are not listed.
+
+    Example::
+
+        kept_truth_metrics([Derive(store=store, outputs=["small_found"], ops=[model, SmallObjectRecall()])])
+        # [{'metric': 'SmallObjectRecall', 'target': 'target', 'keeper': 'Derive', 'why': 'SmallObjectRecall reads …'}]
+    """
+    return _kept_in(ops, "")

@@ -13,6 +13,8 @@ Asserts what `docs/record-metrics.md` claims, on three records small enough to s
 * what the metric reads is read off its inputs, and it is offered only where a model and a dataset fit;
 * the rows are kept in a derived store by record id: a second run and a slice run no model, another
   setting of the metric runs no model, another model gets rows of its own;
+* a kept row does not follow an edited annotation (0.6 where the annotations give 0.8), so there the model's
+  answer is kept and the metric computed from it — and `kept_truth_metrics` names the layout an app refuses;
 * an app that keeps each record's numbers in a cache of its own gets the value over the records its filter
   keeps from `folded`;
 * in a torchmetrics collection it reports beside the other metrics, whatever the batches.
@@ -35,7 +37,15 @@ from recordstream.ops.derive import Derive
 from recordstream.storage.derived import DerivedStore
 from torchmetrics import MetricCollection
 
-from matrainer.record_metrics import MetricNeeds, RecordMetric, folded, kept_rows, metric_needs, offered_metrics
+from matrainer.record_metrics import (
+    MetricNeeds,
+    RecordMetric,
+    folded,
+    kept_rows,
+    kept_truth_metrics,
+    metric_needs,
+    offered_metrics,
+)
 from matrainer.torch import TorchRecordMetric
 
 
@@ -194,6 +204,42 @@ def the_rows_are_kept_by_record_id() -> None:
     print("kept: 3 model runs for the first pass, 0 for a second pass, a slice and another metric setting")
 
 
+def where_the_annotations_change() -> None:
+    """A kept row is found by the record's id, so it does not follow an edited annotation: there the model's
+    answer is kept and the metric computed from it, and an app refuses the layout that keeps the metric's rows."""
+    with tempfile.TemporaryDirectory() as root:
+        store = DerivedStore(root=root)
+        metric = SmallObjectRecall()
+        truth = {record_id: entries["target"] for record_id, entries in RECORDS.items()}
+        model = Derive(ops=[CannedDetector()], outputs=["predictions"], store=store)
+        rows_kept = Derive(ops=[model, metric], outputs=list(metric.produces), store=store)
+        ran = MODEL_RUNS["count"]
+
+        def recall(graph: List[Any]) -> float:
+            scored: List[Dict[str, Any]] = []
+            for record_id in RECORDS:
+                record: Any = {"record_id": record_id, "target": truth[record_id]}
+                for op in graph:
+                    record = op(record)
+                scored.append(record)
+            return metric.fold(scored)["small_object_recall"]
+
+        assert recall([rows_kept]) == recall([model, metric]) == 3 / 5
+        # The annotator moves record b's box onto the object the detector found.
+        truth["b"] = Boxes(boxes=[[25, 25, 45, 45]], labels=[0])
+        assert recall([rows_kept]) == 3 / 5  # the kept rows: read again as they were
+        assert recall([model, metric]) == 4 / 5  # computed from the kept predictions: it follows the edit
+        assert MODEL_RUNS["count"] == ran + 3  # the model ran for the first pass only
+
+        # What an app whose annotations can be edited asks of the graph it is about to run, and refuses with.
+        (found,) = kept_truth_metrics([rows_kept])
+        assert (found["metric"], found["target"], found["keeper"]) == ("SmallObjectRecall", "target", "Derive")
+        assert found["why"].endswith("Keep the model's answer in the Derive and put SmallObjectRecall after it.")
+        assert kept_truth_metrics([model, metric]) == []
+        store.close()
+    print("an edited annotation: the kept rows still say 0.6; computed after the kept predictions, 0.8")
+
+
 def the_value_over_the_records_an_app_keeps() -> None:
     """An app keeps each record's numbers in a cache of its own; `folded` gives the value over any of them."""
     metric = SmallObjectRecall()
@@ -239,5 +285,6 @@ if __name__ == "__main__":
     a_row_per_record_and_a_fold()
     what_it_reads_decides_where_it_is_offered()
     the_rows_are_kept_by_record_id()
+    where_the_annotations_change()
     the_value_over_the_records_an_app_keeps()
     in_a_trainers_metrics_slot()
