@@ -181,21 +181,20 @@ setting of theirs, the files named) and the record's id. Two programs that run t
 same store therefore share its rows: the second runs the wrapped ops on no record the first one scored.
 
 - **Name the same folder** in each program's graph (`root:`). The store has no default folder.
-- **Write the same block** in both graphs: the same ops, settings and files give the same producer.
+- **Write the same block** in both graphs: the same ops, settings and files give the same producer. The ops are
+  asked what they are before every record, so a setting changed between two records puts the later rows under the
+  new settings' name; the earlier rows stay where they are.
 - **Give the record the same id.** The id is recordstream's to decide: two programs that read the same folder the
   same way agree on it.
 - **The record must carry its id** under `record_id`. recordstream's `IdentifiedSource` writes it; a program that
   runs a graph over records of its own hands it over with each record.
-- **Tell the store when a run ends.** `Derive` writes to its store every 256 values and when it is closed. A
-  program that runs a graph itself flushes the store at the end of a run (`store.flush()`), or the last rows never
-  reach the disk.
+- **Nothing is told to the store when a run ends.** A kept row is on disk when its record leaves the `Derive`: a
+  run of a few records, and one that stops half way, leave their rows for the next reader.
 
 Keep there what depends on the record alone, because a kept row is never computed again:
 
 - The model's answer (the inner `Derive` above) is safe to share.
 - A metric's numbers also depend on the truth: see [Where the annotations change](#where-the-annotations-change).
-- A step whose settings are changed after its first record keeps its rows under the first settings' name: wrap
-  only steps whose settings stay as the graph wrote them.
 
 ### Where the annotations change
 
