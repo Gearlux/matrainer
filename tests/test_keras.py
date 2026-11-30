@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -137,6 +138,30 @@ def test_the_callback_ends_the_run_with_the_status_it_is_told(monkeypatch: pytes
     callback.end_run("failed")
     callback.on_train_end()
     assert ended == ["failed", "success"]
+
+
+def test_the_last_epochs_values_are_the_manifests_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keras ends the run inside ``fit``, in ``on_train_end``, and hands that hook the run's last values.
+
+    The code driving the fit gets its history only after ``fit`` returns, when the run has ended — so the run's
+    ending cannot read them off the runnable as it does for every other engine, and the callback writes them.
+    """
+    import yaml
+
+    from matrainer.keras import keras_tracking_callback
+    from matrainer.tracking import provenance
+    from matrainer.tracking.csv_backend import CsvTracker
+
+    monkeypatch.setattr(provenance, "resolve_log_file", lambda: None)
+    tracker = CsvTracker(experiment_name="exp", run_name="r", save_dir=str(tmp_path))
+    callback = keras_tracking_callback([tracker])
+
+    callback.on_train_begin()
+    callback.on_train_end({"loss": 0.5, "val_loss": 0.4, "val_sparse_categorical_accuracy": 0.9})
+
+    manifest = yaml.safe_load((tmp_path / "exp" / "r" / "manifest.yaml").read_text())
+    assert manifest["status"] == "success"
+    assert manifest["metrics"] == {"train/loss": 0.5, "val/loss": 0.4, "val/accuracy": 0.9}
 
 
 def test_a_wired_metric_names_overrides_the_vocabulary() -> None:

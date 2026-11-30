@@ -291,7 +291,11 @@ class TorchLoopRunnable(TorchTrainerRunnable):
                 self._computed_metrics = dict(logs)
 
             logger.info("Training complete.")
-            self._save_checkpoint()
+            weights = self._save_checkpoint()
+            if manifest is not None and weights is not None:
+                # The run's ending reads the checkpoint a trainer REPORTS; this loop is its own
+                # trainer and reports none, so it names the file it saved.
+                manifest.record_output(weights.absolute(), role="last")
             self._after_fit(self, self.train_set, self.val_set, self.test_set)
             write_metrics_sidecar(
                 self.metrics_sidecar_path, self._computed_metrics, self.experiment_name, self.run_name
@@ -347,15 +351,19 @@ class TorchLoopRunnable(TorchTrainerRunnable):
         logger.info("Prediction complete.")
 
     # ---- artifacts + tracking --------------------------------------------------------------- #
-    def _save_checkpoint(self) -> None:
-        """A plain ``state_dict`` — no framework format, because there is no framework."""
+    def _save_checkpoint(self) -> Optional[Path]:
+        """A plain ``state_dict`` — no framework format, because there is no framework.
+
+        Returns the file written, or ``None`` without a ``checkpoint_dir``.
+        """
         if not self.checkpoint_dir:
-            return
+            return None
         directory = Path(self.checkpoint_dir).expanduser()
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "model.pt"
         torch.save(cast(nn.Module, self.model).state_dict(), path)
         logger.info(f"Saved weights to {path}")
+        return path
 
     def _log_run_context(self, trackers: List[Tracker]) -> Any:
         """Provenance through matrainer's plain FUNCTIONS — hookup style (1).

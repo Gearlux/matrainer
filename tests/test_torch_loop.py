@@ -158,6 +158,28 @@ def test_a_checkpoint_is_a_plain_state_dict(tmp_path: Path) -> None:
     assert "weight" in weights and "bias" in weights, "no framework format — a bare Linear state_dict"
 
 
+def test_a_tracked_fit_leaves_its_metrics_weights_and_sidecar_in_the_manifest(tmp_path: Path) -> None:
+    """A tool goes from the run to its model: the loop names the weights file it saved."""
+    import yaml
+
+    from matrainer.tracking.csv_backend import CsvTracker
+
+    tracker = CsvTracker(experiment_name="exp", run_name="r", save_dir=str(tmp_path / "runs"))
+    runnable = _mini(train_set=_records(), max_epochs=1, checkpoint_dir=str(tmp_path / "weights"), trackers=tracker)
+    runnable.val_set = _records(4)
+    runnable.metrics_sidecar_path = str(tmp_path / "metrics.json")
+    runnable.run()
+
+    manifest = yaml.safe_load((tmp_path / "runs" / "exp" / "r" / "manifest.yaml").read_text())
+    assert manifest["status"] == "success"
+    assert manifest["metrics"] == pytest.approx(runnable.computed_metrics)
+    assert manifest["metrics"] == pytest.approx(json.loads((tmp_path / "metrics.json").read_text())["metrics"])
+    assert manifest["outputs"] == [
+        {"kind": "checkpoint", "path": str(tmp_path / "weights" / "model.pt"), "role": "last"},
+        {"kind": "metrics", "path": str(tmp_path / "metrics.json")},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # evaluate / test / predict
 # ---------------------------------------------------------------------------

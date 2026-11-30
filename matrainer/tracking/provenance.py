@@ -30,6 +30,8 @@ tracking backends, independent of any training framework:
   framework only; this module never imports one.
 * :func:`resolve_log_file` — the active loggair output file, captured as an
   artifact at the end of a run.
+* :func:`final_metrics` / :func:`run_outputs` — what a run PRODUCED: its final scalar
+  metrics and the files it wrote, read off the runnable by name when the run ends.
 * :func:`log_run_context` — the ONE orchestration entry: stamp the git hash as a
   tag + hyperparam, log the config-script path, and upload the config tree to
   every tracker. :func:`capture_log_file` uploads the log file at finalize time.
@@ -51,6 +53,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
+from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -809,6 +812,87 @@ def _manifest_folder(first: Tracker, runnable: Any) -> Optional[Path]:  # any ru
     return first.log_dir or _output_folder(runnable)
 
 
+def final_metrics(runnable: Any) -> Dict[str, float]:  # any runnable: the attribute is read by name
+    """The final scalar metrics of a run, read off ``runnable.computed_metrics`` — ``{}`` when it has none.
+
+    ``computed_metrics`` is the name every trainer base gives its post-run metrics, so this holds no
+    framework's code. A runnable raises there until its run has produced a value — one that failed
+    before its first epoch never does — and an object without the attribute has nothing to say:
+    both are ``{}``, never a raise. Only real numbers are kept, as plain floats.
+    """
+    try:
+        values = getattr(runnable, "computed_metrics", None)
+    except Exception as exc:
+        logger.debug(f"final_metrics: {type(runnable).__name__} has computed none: {exc}")
+        return {}
+    if not isinstance(values, Mapping):
+        return {}
+    return {
+        str(name): float(value)
+        for name, value in values.items()
+        if isinstance(value, Real) and not isinstance(value, bool)
+    }
+
+
+def run_outputs(runnable: Any) -> List[Dict[str, Any]]:  # any runnable: the attributes are read by name
+    """The files a finished run wrote, one ``outputs`` entry each (``kind``, ``path``, …), each listed once.
+
+    Read off the runnable by name, so this module still imports no framework:
+
+    * the checkpoints its trainer REPORTS (``kind: checkpoint``) — ``best_model_path`` and
+      ``last_model_path`` of each of ``runnable.trainer.checkpoint_callbacks``, the names a
+      Lightning ``Trainer`` and its ``ModelCheckpoint`` use. ``role`` is ``best`` or ``last``; a
+      best one carries the ``monitor`` it was chosen by and that metric's ``value`` when the
+      callback has them. A local path is made absolute — under a tracker's default ``./runs`` the
+      trainer reports one relative to the launch folder — and a remote one (``s3://…``) stays as written.
+    * ``metrics_sidecar_path`` — the final-metrics JSON (``kind: metrics``), as an absolute path and
+      only when THIS run wrote it: the attribute is where a sidecar WOULD go, and a config naming one
+      path for every run finds the last run's file there until this one writes its own. The file is
+      this run's when its stamp (:func:`~matrainer.artifacts.write_metrics_sidecar`) is the runnable's
+      ``experiment_name`` and ``run_name``.
+
+    A file a trainer saves without reporting it this way is that trainer's to state, through
+    :meth:`RunManifest.record_output <matrainer.tracking.manifest.RunManifest.record_output>`.
+    An object that reports no file gives ``[]``; reading what a run wrote never raises.
+    """
+    entries: List[Dict[str, Any]] = []
+
+    def add(kind: str, path: str, **facts: Any) -> None:
+        path = path if "://" in path else os.path.abspath(os.path.expanduser(path))
+        if all(entry["path"] != path for entry in entries):
+            entries.append({"kind": kind, "path": path, **facts})
+
+    try:
+        callbacks = getattr(getattr(runnable, "trainer", None), "checkpoint_callbacks", None)
+        for callback in callbacks if isinstance(callbacks, (list, tuple)) else ():
+            best = getattr(callback, "best_model_path", None)
+            if isinstance(best, str) and best:
+                monitor, score = getattr(callback, "monitor", None), getattr(callback, "best_model_score", None)
+                # A float now: the trainer's score is a tensor, and the manifest outlives the run.
+                chosen_by = {"monitor": monitor, "value": float(score)} if monitor and score is not None else {}
+                add("checkpoint", best, role="best", **chosen_by)
+            last = getattr(callback, "last_model_path", None)
+            if isinstance(last, str) and last:
+                add("checkpoint", last, role="last")
+    except Exception as exc:  # a LightningModule no Trainer holds raises at `.trainer`
+        logger.debug(f"run_outputs: {type(runnable).__name__} has no trainer to ask: {exc}")
+    sidecar = getattr(runnable, "metrics_sidecar_path", None)
+    if isinstance(sidecar, (str, os.PathLike)) and str(sidecar) and _written_by(Path(sidecar).expanduser(), runnable):
+        add("metrics", str(sidecar))
+    return entries
+
+
+def _written_by(sidecar: Path, runnable: Any) -> bool:  # any runnable: the names are read by name
+    """Whether the metrics sidecar at ``sidecar`` is on disk and stamped with ``runnable``'s experiment and run."""
+    try:
+        stamp = json.loads(sidecar.read_text())
+    except (OSError, ValueError) as exc:
+        logger.debug(f"run_outputs: no metrics sidecar of this run at {sidecar}: {exc}")
+        return False
+    identity = (getattr(runnable, "experiment_name", ""), getattr(runnable, "run_name", ""))
+    return isinstance(stamp, dict) and (stamp.get("experiment_name"), stamp.get("run_name")) == identity
+
+
 def log_run_context(
     trackers: Sequence[Tracker],
     params: Optional[Mapping[str, Any]] = None,
@@ -836,7 +920,8 @@ def log_run_context(
         runnable: The configured object about to run. Given one, the resolved
             configuration is dumped, its hyperparameters derived, and every dataset its
             sources identify recorded — do not hand-build a params dict, or a dataset
-            record, for something this can read.
+            record, for something this can read. The manifest also keeps it (weakly), and
+            :func:`capture_log_file` reads its final metrics and written files at the end.
         manifest: Reuse an existing manifest instead of building one. Without it, one is
             built from the FIRST tracker's identity and ``log_dir``, so the manifest lands
             beside that backend's own artifacts — or, when that tracker is remote-only (no
@@ -867,6 +952,9 @@ def log_run_context(
             # by the time this is called a CLI verb has already overridden any YAML value.
             task=getattr(runnable, "task", None),
         )
+    if runnable is not None:
+        # Kept (weakly) for the run's END: `capture_log_file` reads what this object produced.
+        manifest.runnable = runnable
 
     manifest.capture_environment()
     if capture_code:
@@ -930,6 +1018,12 @@ def capture_log_file(
 
     With a manifest, the log is also COPIED into the run folder's ``logs/`` — the folder then holds the whole run.
 
+    The manifest first records what the run PRODUCED (:meth:`RunManifest.capture_results
+    <matrainer.tracking.manifest.RunManifest.capture_results>`): the final metrics and the files
+    written, read off the runnable :func:`log_run_context` was given. Here, once, for every trainer —
+    and before the push below, so each backend's copy holds them too. A run that failed keeps what it
+    had produced; its ``status`` says how it ended.
+
     The end-of-run counterpart to :func:`log_run_context`, and the ONE place a run's terminal
     status is stated. Passing the manifest it returned stamps that status and pushes the final
     state, so the record a backend holds matches the one on disk.
@@ -963,6 +1057,7 @@ def capture_log_file(
     """
     log_file = resolve_log_file()
     if manifest is not None:
+        manifest.capture_results()
         manifest.finish(status)
         if log_file is not None:
             _copy_into_run_folder(log_file, manifest.directory / "logs")
@@ -1034,6 +1129,7 @@ __all__ = [
     "environment_snapshot",
     "failure_status",
     "file_digest",
+    "final_metrics",
     "get_git_commit_hash",
     "git_state",
     "included_config_paths",
@@ -1043,4 +1139,5 @@ __all__ = [
     "platform_state",
     "portable",
     "resolve_log_file",
+    "run_outputs",
 ]

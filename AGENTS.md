@@ -108,6 +108,18 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   (`tests/tracking/test_provenance.py::test_the_run_is_ended_AFTER_the_artifacts_are_pushed`,
   `::test_capture_log_file_can_upload_without_ending_the_run`; consumer-side
   `test_the_terminal_call_is_the_one_that_ends_the_run`).
+- What a run produced is read ONCE, at its end: `capture_log_file` calls `RunManifest.capture_results()` before the
+  push, over the runnable `log_run_context` was given (held WEAKLY), by name — `computed_metrics` → `metrics`; each
+  `trainer.checkpoint_callbacks`' `best_model_path` / `last_model_path` → `outputs` (local paths absolute); a
+  `metrics_sidecar_path` file only when its stamp is the runnable's `experiment_name` / `run_name`. A trainer adds
+  code only for what that cannot see: the torch loop's `record_output(model.pt, role="last")`, the Keras callback's
+  `metrics` from `on_train_end`'s logs (Keras ends the run inside `fit`). `MANIFEST_VERSION` stays 1 for an added
+  section (`tests/tracking/test_provenance.py::test_a_finished_run_has_its_metrics_and_outputs_in_the_manifest`,
+  `::test_a_sidecar_an_earlier_run_left_is_not_this_runs_output`, `::test_a_local_checkpoint_is_recorded_by_its_absolute_path`,
+  `tests/tracking/test_manifest.py::test_the_manifest_does_not_keep_the_object_that_ran_alive`,
+  `tests/lightning/test_lightning_runnable.py::test_a_tracked_fit_leaves_its_metrics_and_its_checkpoint_in_the_manifest`,
+  `tests/test_torch_loop.py::test_a_tracked_fit_leaves_its_metrics_weights_and_sidecar_in_the_manifest`,
+  `tests/test_keras.py::test_the_last_epochs_values_are_the_manifests_metrics`). §18.
 - A trainer's work between `log_run_context` and the run's end runs inside `with ending_the_run(trackers, manifest):`,
   never before a last-line `capture_log_file(..., status="success")`: a run that raises is ended as `failed`
   (`interrupted` for a Ctrl-C) with its log file, and the error raised again. Keras calls no callback when a fit

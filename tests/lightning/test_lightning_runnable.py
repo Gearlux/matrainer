@@ -213,3 +213,54 @@ def test_the_run_hands_mps_low_watermark_to_torch_before_the_task_starts(monkeyp
     monkeypatch.setattr(runnable, "initialize", initialize)
     runnable.run()
     assert seen == [0.5] and at_initialize == [[0.5]]
+
+
+# ---------------------------------------------------------------------------
+# what a tracked fit leaves in its manifest
+# ---------------------------------------------------------------------------
+def _tracked_fit(tmp_path: Any, **kwargs: Any) -> Any:
+    """A one-epoch fit on a CSV tracker, with Lightning's own checkpointing left ON."""
+    from matrainer.tracking.csv_backend import CsvTracker
+
+    tracker = CsvTracker(experiment_name="exp", run_name="r", save_dir=str(tmp_path / "runs"))
+    runnable = _mini(train_set=_records(), task="fit", trackers=tracker, **kwargs)
+    runnable.val_set = _records(4)
+    runnable.lightning = PartialClass(
+        L.Trainer,
+        max_epochs=1,
+        accelerator="cpu",
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        num_sanity_val_steps=0,
+        log_every_n_steps=1,
+    )
+    runnable.run()
+    return runnable
+
+
+def test_a_tracked_fit_leaves_its_metrics_and_its_checkpoint_in_the_manifest(tmp_path: Any) -> None:
+    """A tool goes from the run to its model: the checkpoint is what the ``pl.Trainer`` reports it saved."""
+    import yaml
+
+    runnable = _tracked_fit(tmp_path)
+
+    run_folder = tmp_path / "runs" / "exp" / "r"
+    manifest = yaml.safe_load((run_folder / "manifest.yaml").read_text())
+    assert manifest["status"] == "success"
+    assert manifest["metrics"] == pytest.approx(runnable.computed_metrics)
+    assert {"train/loss", "val/loss", "val/mae"} <= set(manifest["metrics"])
+    (checkpoint,) = manifest["outputs"]
+    assert checkpoint["kind"] == "checkpoint" and checkpoint["role"] == "best"
+    assert checkpoint["path"] == runnable.trainer.checkpoint_callback.best_model_path
+    assert torch.load(checkpoint["path"], weights_only=False)["state_dict"].keys() >= {"model.weight", "model.bias"}
+
+
+def test_a_fit_then_test_run_adds_the_test_metrics_and_lists_the_checkpoint_once(tmp_path: Any) -> None:
+    """Lightning ends that run twice — after the fit and after the test pass."""
+    import yaml
+
+    _tracked_fit(tmp_path, test_set=_records(4))
+
+    manifest = yaml.safe_load((tmp_path / "runs" / "exp" / "r" / "manifest.yaml").read_text())
+    assert {"train/loss", "val/mae", "test/mae"} <= set(manifest["metrics"])
+    assert [entry["kind"] for entry in manifest["outputs"]] == ["checkpoint"]

@@ -1649,3 +1649,76 @@ A third rule, added to `StageReduce` with its definition; `deciding` by the scor
 `per`, once a package has a vector per window beside the window's answer. What you may not do: let the reader name the
 rule; name a sample's record other than through `derive` and `box_region`; make a set of boxes records other than
 through `BoxesToRecords`.
+
+## 18. A run's manifest records what the run produced, read at the run's end (2026-11-30)
+
+### Context
+
+Record 3 lists "where the checkpoints landed" among the facts a run needs. The manifest had an `outputs` section and
+`RunManifest.record_output`, and nothing called it, so `outputs` was always empty. A run's final metrics went to the
+trackers and to the metrics sidecar, never to the manifest. A tool holding a run's manifest could not get from it to
+the model the run trained, or to the numbers it ended on.
+
+### Decision
+
+- **`metrics` is a mapping section, before `outputs`.** It holds the run's final scalar metrics. `MANIFEST_VERSION`
+  stays 1: a section was added, and every key a reader of version 1 knows keeps its meaning.
+- **One place fills both, for every trainer.** `capture_log_file`, where every run already ends, calls
+  `RunManifest.capture_results()` before it pushes the manifest. It reads the object `log_run_context` was given, by
+  attribute name, so the module imports no framework: `computed_metrics` (the name of every trainer base's post-run
+  metrics), the `best_model_path` and `last_model_path` of each of `trainer.checkpoint_callbacks` (a `pl.Trainer`'s
+  names), and `metrics_sidecar_path`.
+- **The manifest holds the runnable weakly.** The exit hook keeps every manifest until the process ends; a strong
+  reference would keep every finished run's model in memory with it.
+- **A local checkpoint path is made absolute.** Under a tracker's default `./runs` a `pl.Trainer` reports its
+  checkpoint relative to the launch folder; an absolute path is also contracted under a root like every other path.
+  A remote path stays as written.
+- **The sidecar is listed only when this run wrote it.** Its path is where a sidecar would go, and a path shared by
+  every run holds the last run's file. The file's stamp (`experiment_name`, `run_name`) tells the two apart, without
+  comparing clocks.
+- **Framework code only where the one place cannot see.** The torch loop is its own trainer and reports no
+  checkpoint, so it names the `model.pt` it saved (`record_output(..., role="last")`). Keras ends the run inside
+  `fit`, in `on_train_end`, before the runnable has its metrics, so the Keras tracking callback writes `metrics` from
+  the logs that hook receives.
+
+Rejected: a `runnable=` argument on `capture_log_file` and `ending_the_run`, which changes every trainer's call;
+reading checkpoints in the Lightning `TrackingCallback`, which would be a second place.
+
+### Consequences
+
+Measured on 2026-11-30 with the runnables of `examples/trainer_api_lightning.py` (three epochs on CPU, a test pass,
+`SaveBest(monitor="val/mae", mode="min")` plus `SaveLast()`) and `examples/trainer_api_loop.py` (three epochs, `checkpoint_dir`
+and `metrics_sidecar_path` set), each tracked to a `CsvTracker`. Before this record, both manifests had no `metrics`
+key and `outputs: []`, while the runs had written `epoch=2-step=12.ckpt` and `last.ckpt`, and `model.pt` and
+`loop.json`. After it, the Lightning manifest held six metrics (`test/mae` among them, from the second ending) and
+both checkpoints, the best one with `monitor: val/mae` and its value; the loop manifest held four metrics, `model.pt`
+and the sidecar. Each listed checkpoint loaded with `torch.load`. The `pl.Trainer` had reported
+`./runs/evidence/lightning/checkpoints/epoch=2-step=12.ckpt`; the manifest held the absolute path.
+
+Aim projects every section but `params` as a run value, so a run now has `run["metrics"]` beside Aim's own metric
+sequences; against the real library both read back. The other backends read named sections and are unchanged.
+
+Not listed: a Keras `ModelCheckpoint` callback's files, and the Keras sidecar, written after the run ended; a score a
+Keras task adds after the fit is missing from `metrics`. The folders a Hugging Face `Trainer` saves, a TensorFlow
+SavedModel export and a predictions sink's records are not reachable from the runnable by a generic name. A
+`TrackingCallback` built without `runnable=` records neither section. A run name fixed in the config makes an earlier
+run's sidecar look like this run's.
+
+### Example
+
+```python
+import os
+import yaml
+
+manifest = yaml.safe_load(open("runs/evidence/lightning/manifest.yaml"))
+best = next(entry for entry in manifest["outputs"] if entry.get("role") == "best")
+best["path"]                        # '$PROJECT_ROOT/runs/evidence/lightning/checkpoints/epoch=2-step=12.ckpt'
+os.path.expandvars(best["path"])    # the checkpoint on this machine
+manifest["metrics"]["val/mae"]      # the number it was chosen by
+```
+
+### What you may change
+
+An entry kind for a file a runnable reports by a generic name (an export folder, a predictions location); a size and
+digest per output file. What you may not do: write `metrics` from a trainer where the runnable can be read at the
+run's end; hold the runnable strongly; record a local output by a relative path; list a sidecar another run stamped.

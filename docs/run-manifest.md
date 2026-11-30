@@ -9,9 +9,9 @@ Runnable twin: [`examples/run_manifest.py`](../examples/run_manifest.py) — a m
 `log_run_context` is the **one call at the start of a run**. It fills a [run manifest](#the-run-manifest)
 — environment, code state, configuration, hyperparameters — and projects it onto every tracker,
 plus the `git.commit` tag and the config tree as `config/` artifacts. `capture_log_file` is its
-end-of-run counterpart, and it is where a run ENDS: it uploads the loggair output file, finishes
-the manifest, and finalizes every tracker — in that order, because a backend with an explicit run
-lifecycle stops accepting writes once the run is closed.
+end-of-run counterpart, and it is where a run ENDS: it records [what the run produced](#what-the-run-produced-metrics-and-outputs),
+uploads the loggair output file, finishes the manifest, and finalizes every tracker — in that order,
+because a backend with an explicit run lifecycle stops accepting writes once the run is closed.
 
 That last part is deliberately not left to the caller. A run whose tracker is never finalized
 stays `RUNNING` in the UI with no end time and therefore no duration, while its manifest on disk
@@ -27,8 +27,7 @@ trackers = [CsvTracker(), MlflowTracker(experiment_name="drone-classify")]
 
 manifest = log_run_context(trackers, runnable=my_configured_runnable)
 # ... run training ...
-manifest.record_output("epoch=3.ckpt", monitor="val/acc", value=0.91)
-capture_log_file(trackers, manifest=manifest, status="success")
+capture_log_file(trackers, manifest=manifest, status="success")  # also records the metrics and the checkpoints
 ```
 
 A run that can fail wraps its work in `ending_the_run`, which makes that last call for you — as
@@ -64,7 +63,7 @@ sanctioned helpers.
 ## The run manifest
 
 `RunManifest` is the one record of everything *static* about a run — identity, command line, code
-state, configuration, hyperparameters, environment, datasets, models, outputs. It is the **union**:
+state, configuration, hyperparameters, environment, datasets, models, final metrics, outputs. It is the **union**:
 every fact lands here whichever backend you use, and a backend's native slot is a projection of it,
 never an alternative. That is what keeps a run tracked to a server comparable with the same run
 tracked to a local directory.
@@ -134,6 +133,7 @@ models:
   url: https://huggingface.co/timm/efficientvit_b0.r224_in1k
   role: pretrained
   slot: model
+metrics: {}
 outputs:
 - kind: checkpoint
   path: epoch=3.ckpt
@@ -151,7 +151,7 @@ whatever handler was there before, so your Ctrl-C still behaves like Ctrl-C. Pas
 | Section | Kind | Written with |
 |---|---|---|
 | `run` | mapping | the constructor (`experiment_name` / `run_name` / `task`) + `set("run", …)` |
-| `command`, `config`, `params`, `env` | mapping | `set(section, {...})` — merges, never replaces |
+| `command`, `config`, `params`, `env`, `metrics` | mapping | `set(section, {...})` — merges, never replaces |
 | `code`, `datasets`, `models`, `outputs` | list | `add(section, {...})`, or `record_dataset` / `record_model` / `record_output` |
 
 Two files sit *beside* the manifest rather than inside it — `config/final.yaml` and
@@ -321,6 +321,75 @@ class MyModel:
 
 Read stored configuration only — the property is asked of wrappers that may never run, and must
 never build or download anything to answer.
+
+### What the run produced: `metrics` and `outputs`
+
+`capture_log_file` fills both sections when the run ends (`RunManifest.capture_results()`). It reads
+the object `log_run_context` was given as `runnable=`, so no trainer needs a call of its own. It runs
+before the manifest is pushed, so every backend's copy holds both sections too.
+
+- `metrics` — the run's final scalar metrics: the runnable's `computed_metrics`, as plain numbers.
+- `outputs` — one entry per file the run wrote:
+  - `kind: checkpoint` — a checkpoint the trainer reports. For a `pl.Trainer`: each `ModelCheckpoint`'s
+    `best_model_path` (`role: best`, with its `monitor` and that metric's `value`) and `last_model_path`
+    (`role: last`). The torch loop names the `model.pt` it saved (`role: last`).
+  - `kind: metrics` — the metrics sidecar (`metrics_sidecar_path`), when this run wrote it.
+
+A real run on 2026-11-30: the runnable of `examples/trainer_api_lightning.py`, three epochs on CPU, a
+test pass after the fit, `SaveBest(monitor="val/mae", mode="min")` plus `SaveLast()`, a `CsvTracker`
+in its default `./runs`, and `PROJECT_ROOT` set to the launch folder:
+
+```yaml
+metrics:
+  train/loss_step: 1.5755722522735596
+  val/loss: 1.0725712776184082
+  val/mae: 0.8102571964263916
+  train/loss: 1.2559568881988525
+  train/mae: 0.8857482671737671
+  test/mae: 0.8102571964263916
+outputs:
+- kind: checkpoint
+  path: $PROJECT_ROOT/runs/evidence/lightning/checkpoints/epoch=2-step=12.ckpt
+  role: best
+  monitor: val/mae
+  value: 0.8102571964263916
+- kind: checkpoint
+  path: $PROJECT_ROOT/runs/evidence/lightning/checkpoints/last.ckpt
+  role: last
+```
+
+The runnable of `examples/trainer_api_loop.py` on the same day, with `checkpoint_dir: weights` and
+`metrics_sidecar_path: metrics/loop.json`:
+
+```yaml
+outputs:
+- kind: checkpoint
+  path: $PROJECT_ROOT/weights/model.pt
+  role: last
+- kind: metrics
+  path: $PROJECT_ROOT/metrics/loop.json
+```
+
+How to read them:
+
+- A local path is absolute, so it is contracted under a root like any other path. The trainer
+  above reported `./runs/evidence/lightning/checkpoints/…`, relative to the launch folder. A remote
+  path (`s3://…`) stays as the trainer wrote it.
+- A Lightning fit with a test pass ends twice. The second ending adds the `test/` metrics and lists
+  no file twice.
+- A run that failed keeps what it had produced. `status` says how it ended.
+- The sidecar is listed only when its stamp is this run's `experiment_name` and `run_name`. A
+  sidecar path shared by every run holds the last run's file until this run writes its own.
+- A file no trainer reports is named with `manifest.record_output(path, role="last")`.
+
+What is not listed:
+
+- Keras ends the run inside `fit`. Its tracking callback writes `metrics` from the last epoch's logs,
+  so a score a task adds after the fit is missing, and the sidecar is written after the run ended.
+  Files of a Keras `ModelCheckpoint` callback are not listed.
+- The folders a Hugging Face `Trainer` saves, a TensorFlow SavedModel export and the records a
+  predictions sink writes are not listed: no runnable reports them.
+- A `TrackingCallback` built without `runnable=` records neither section.
 
 ### Portable paths
 

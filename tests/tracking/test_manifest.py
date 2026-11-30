@@ -10,6 +10,7 @@ The three properties worth pinning, all easy to regress:
 """
 
 import atexit
+import gc
 import hashlib
 import json
 import signal
@@ -1137,3 +1138,149 @@ def test_the_resolved_config_names_classes_by_their_importable_path(tmp_path: Pa
     dumped = (tmp_path / "config" / "final.yaml").read_text()
     assert "_target_: matrainer.checkpoints.SaveLast" in dumped, dumped
     assert isinstance(load(dumped), SaveLast)
+
+
+# --------------------------------------------------------------------------- #
+# what the run produced: final metrics + output files
+# --------------------------------------------------------------------------- #
+
+
+class _CheckpointCallback:
+    """What a Lightning ``ModelCheckpoint`` reports after a fit — under the same attribute names."""
+
+    def __init__(self, best: str = "", last: str = "", monitor: Optional[str] = None, score: Any = None) -> None:
+        self.best_model_path = best
+        self.last_model_path = last
+        self.monitor = monitor
+        self.best_model_score = score
+
+
+class _Trainer:
+    def __init__(self, *callbacks: _CheckpointCallback) -> None:
+        self.checkpoint_callbacks = list(callbacks)
+
+
+class _FinishedRun:
+    """A runnable after its run, answering under the names every trainer base uses."""
+
+    def __init__(
+        self, metrics: Optional[Dict[str, Any]] = None, sidecar: Optional[str] = None, trainer: Any = None
+    ) -> None:
+        self.experiment_name = "exp"
+        self.run_name = "r"
+        self.computed_metrics = metrics or {}
+        self.metrics_sidecar_path = sidecar
+        self.trainer = trainer
+
+
+def test_metrics_is_a_mapping_section_and_the_version_stays() -> None:
+    """An added section is one more key: everything a reader of version 1 knows is still where it was."""
+    assert "metrics" in MAPPING_SECTIONS
+    assert SECTIONS[-2:] == ("metrics", "outputs")
+    assert MANIFEST_VERSION == 1
+
+
+def test_capture_results_records_the_final_metrics_and_the_files_the_run_wrote(tmp_path: Path) -> None:
+    from matrainer.artifacts import write_metrics_sidecar
+
+    sidecar = tmp_path / "metrics.json"
+    write_metrics_sidecar(sidecar, {"val/acc": 0.91}, "exp", "r")
+    best = str(tmp_path / "checkpoints" / "epoch=3.ckpt")
+    last = str(tmp_path / "checkpoints" / "last.ckpt")
+    trainer = _Trainer(_CheckpointCallback(best=best, last=last, monitor="val/acc", score=0.91))
+    m = RunManifest(run_dir=tmp_path / "run")
+
+    m.capture_results(_FinishedRun({"val/acc": 0.91, "train/loss": 0.2}, str(sidecar), trainer))
+
+    doc = read_yaml(m)
+    assert doc["metrics"] == {"val/acc": 0.91, "train/loss": 0.2}
+    assert doc["outputs"] == [
+        {"kind": "checkpoint", "path": best, "role": "best", "monitor": "val/acc", "value": 0.91},
+        {"kind": "checkpoint", "path": last, "role": "last"},
+        {"kind": "metrics", "path": str(sidecar)},
+    ]
+    assert doc == json.loads(m.json_path.read_text())
+
+
+def test_capture_results_twice_lists_a_file_once_and_merges_the_metrics(tmp_path: Path) -> None:
+    """A Lightning fit followed by its test pass ends twice: the second ending adds the test metrics, no file."""
+    best = str(tmp_path / "epoch=0.ckpt")
+    run = _FinishedRun({"val/acc": 0.91}, trainer=_Trainer(_CheckpointCallback(best=best)))
+    m = RunManifest(run_dir=tmp_path / "run")
+
+    m.capture_results(run)
+    run.computed_metrics = {"val/acc": 0.91, "test/acc": 0.88}
+    m.capture_results(run)
+
+    doc = read_yaml(m)
+    assert doc["metrics"] == {"val/acc": 0.91, "test/acc": 0.88}
+    assert [entry["path"] for entry in doc["outputs"]] == [best]
+
+
+def test_capture_results_leaves_a_file_recorded_by_hand_as_it_was(tmp_path: Path) -> None:
+    weights = str(tmp_path / "model.pt")
+    m = RunManifest(run_dir=tmp_path / "run")
+    m.record_output(weights, role="last")
+
+    m.capture_results(_FinishedRun({"val/acc": 0.5}, trainer=_Trainer(_CheckpointCallback(best=weights))))
+
+    assert read_yaml(m)["outputs"] == [{"kind": "checkpoint", "path": weights, "role": "last"}]
+
+
+def test_capture_results_writes_both_sections_in_one_pass(tmp_path: Path) -> None:
+    writes: List[int] = []
+    m = RunManifest(run_dir=tmp_path / "run")
+    original = m.write
+
+    def counting_write() -> None:
+        writes.append(1)
+        original()
+
+    m.write = counting_write  # type: ignore[method-assign]
+    m.capture_results(_FinishedRun({"val/acc": 0.5}, trainer=_Trainer(_CheckpointCallback(best="/w/a.ckpt"))))
+    assert len(writes) == 1
+
+
+def test_capture_results_with_nothing_produced_writes_nothing(tmp_path: Path) -> None:
+    """A run that failed before its first epoch produced nothing, which is not an error."""
+    m = RunManifest(run_dir=tmp_path / "run")
+    m.capture_results(_FinishedRun())
+    m.capture_results()  # and no runnable at all
+    assert not (tmp_path / "run").exists()
+
+
+def test_capture_results_reads_the_runnable_the_manifest_was_given(tmp_path: Path) -> None:
+    run = _FinishedRun({"val/acc": 0.5})
+    m = RunManifest(run_dir=tmp_path / "run")
+    m.runnable = run
+    m.capture_results()
+    assert m.section("metrics") == {"val/acc": 0.5}
+
+
+def test_the_manifest_does_not_keep_the_object_that_ran_alive(tmp_path: Path) -> None:
+    """The exit hook holds every manifest until the process ends; a finished run's model must not stay with it."""
+    run = _FinishedRun({"val/acc": 0.5})
+    m = RunManifest(run_dir=tmp_path / "run")
+    m.runnable = run
+    assert m.runnable is run
+    del run
+    gc.collect()
+    assert m.runnable is None
+
+
+def test_an_object_that_cannot_be_referenced_weakly_is_not_remembered(tmp_path: Path) -> None:
+    m = RunManifest(run_dir=tmp_path / "run")
+    m.runnable = object()  # a bare object has no weak-reference slot
+    assert m.runnable is None
+    m.capture_results()  # and the run still ends
+
+
+def test_an_output_under_a_configured_root_is_recorded_against_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file a tool follows from a run to its model is found on a machine that keeps its models elsewhere."""
+    monkeypatch.setenv("MODEL_ROOT", str(tmp_path))
+    best = str(tmp_path / "exp" / "epoch=0.ckpt")
+    m = RunManifest(run_dir=tmp_path / "run")
+    m.capture_results(_FinishedRun(trainer=_Trainer(_CheckpointCallback(best=best))))
+    assert read_yaml(m)["outputs"][0]["path"] == "$MODEL_ROOT/exp/epoch=0.ckpt"

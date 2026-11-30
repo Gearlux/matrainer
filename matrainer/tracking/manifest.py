@@ -1,8 +1,8 @@
 """``RunManifest`` — the crash-safe, backend-neutral record of what produced a run.
 
 The manifest is the **union** of everything static about a run — identity, command
-line, code state, configuration, hyperparameters, environment, datasets, models and
-output files. A tracking backend's native slot (a hosted server's dataset-input API,
+line, code state, configuration, hyperparameters, environment, datasets, models, final
+metrics and output files. A tracking backend's native slot (a hosted server's dataset-input API,
 an artifact-lineage graph, a hyperparameter plugin) is a **projection** of it, never
 an alternative: every fact lands here unconditionally, a backend that has a native
 home for a fact *also* writes it there, and no fact is ever native-only. That is what
@@ -37,6 +37,7 @@ import os
 import signal
 import sys
 import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
@@ -51,6 +52,8 @@ from matrainer.tracking import provenance
 logger = get_logger(__name__)
 
 #: Bumped when the on-disk layout changes incompatibly, so a reader can refuse politely.
+#: An ADDED section (``metrics``, 2026-11-30) is not that: every key a reader of this version
+#: knows is still there, with the meaning it had.
 MANIFEST_VERSION = 1
 
 MANIFEST_YAML = "manifest.yaml"
@@ -88,6 +91,7 @@ ManifestSection = Literal[
     "env",
     "datasets",
     "models",
+    "metrics",
     "outputs",
 ]
 
@@ -209,6 +213,28 @@ class RunManifest:
         # (so they follow a copied run directory, and so `run_dir` staying re-assignable does
         # not leave absolute paths behind). Read through :meth:`artifacts`.
         self._artifacts: List[str] = []
+        # The object that runs, held WEAKLY (see :attr:`runnable`).
+        self._runnable: Optional["weakref.ReferenceType[Any]"] = None
+
+    @property
+    def runnable(self) -> Any:
+        """The object whose run this records, or ``None`` — never given, or no longer alive.
+
+        :func:`~matrainer.tracking.provenance.log_run_context` sets it, and :meth:`capture_results`
+        reads what it produced when the run ends. It is held WEAKLY: the exit hook keeps this
+        manifest for the life of the process, so a strong reference would keep every finished
+        run's model in memory with it. An object that cannot be referenced weakly is not kept,
+        and its run ends without results.
+        """
+        return self._runnable() if self._runnable is not None else None
+
+    @runnable.setter
+    def runnable(self, value: Any) -> None:
+        try:
+            self._runnable = weakref.ref(value) if value is not None else None
+        except TypeError as exc:
+            logger.debug(f"RunManifest cannot hold {type(value).__name__} weakly; its results are not read: {exc}")
+            self._runnable = None
 
     # -- location ---------------------------------------------------------------------------
 
@@ -487,6 +513,39 @@ class RunManifest:
             return
         with self._lock:
             self._sections["models"].extend(entries)
+        self.write()
+
+    def capture_results(self, runnable: Any = None) -> None:
+        """Fill ``metrics`` and ``outputs`` — what the run PRODUCED, read off the object that ran.
+
+        The end-of-run twin of :meth:`capture_datasets` / :meth:`capture_models`, and done here for
+        the same reason: :func:`~matrainer.tracking.provenance.capture_log_file` calls it for every
+        trainer, so no trainer has a call of its own to forget. The final scalar metrics are
+        :func:`~matrainer.tracking.provenance.final_metrics`, the files
+        :func:`~matrainer.tracking.provenance.run_outputs`.
+
+        Safe to reach more than once — a Lightning fit followed by its test pass ends twice:
+        metrics merge (the later value wins) and a file already listed, by this or by
+        :meth:`record_output`, is not listed again.
+
+        A no-op when the run produced nothing, which a run that failed before its first epoch did.
+
+        Args:
+            runnable: The object that ran. ``None`` (default) reads :attr:`runnable`, the one
+                :func:`~matrainer.tracking.provenance.log_run_context` was given.
+        """
+        runnable = self.runnable if runnable is None else runnable
+        if runnable is None:
+            return
+        metrics = provenance.final_metrics(runnable)
+        written = provenance.run_outputs(runnable)
+        with self._lock:
+            listed = {entry.get("path") for entry in self._sections["outputs"]}
+            outputs = [entry for entry in written if entry["path"] not in listed]
+            if not metrics and not outputs:
+                return
+            self._sections["metrics"].update(metrics)
+            self._sections["outputs"].extend(outputs)
         self.write()
 
     def _write_artifact(self, relative: Union[str, Path], text: str) -> Optional[Dict[str, Any]]:

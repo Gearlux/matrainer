@@ -92,6 +92,11 @@ def keras_tracking_callback(
                 tracker.log_metrics(reported, step=epoch)
 
         def on_train_end(self, logs: Optional[Dict[str, float]] = None) -> None:
+            # The run's final metrics, into the manifest HERE: Keras hands them to this hook and
+            # ends the run in it, while the code driving the fit has them only once `fit` returned
+            # — too late for the run's ending to read them off the runnable as it does elsewhere.
+            if self.manifest is not None and logs:
+                self.manifest.set("metrics", names(dict(logs), source="keras"))
             self.end_run("success")
 
         def end_run(self, status: Any) -> None:

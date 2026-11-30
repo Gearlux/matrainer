@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional
 import pytest
 import yaml
 
+from matrainer.artifacts import write_metrics_sidecar
 from matrainer.tracking import CsvTracker, provenance
 from matrainer.tracking.base import Tracker
 
@@ -1484,3 +1485,244 @@ def test_a_checkpoint_model_carries_its_digest_into_the_manifest(tmp_path: Path)
     remote, local = entries
     assert "digest" not in remote and "size" not in remote  # a Hub reference is not fetched
     assert local["size"] == 7 and len(local["digest"]) == 64
+
+
+# --------------------------------------------------------------------------- #
+# what the run produced: final metrics + the files it wrote
+# --------------------------------------------------------------------------- #
+
+
+class _ReportingCheckpoint:
+    """What a Lightning ``ModelCheckpoint`` reports after a fit — under the same attribute names."""
+
+    def __init__(self, best: str = "", last: str = "", monitor: Optional[str] = None, score: Any = None) -> None:
+        self.best_model_path = best
+        self.last_model_path = last
+        self.monitor = monitor
+        self.best_model_score = score
+
+
+class _ToyTrainer:
+    def __init__(self, *callbacks: _ReportingCheckpoint) -> None:
+        self.checkpoint_callbacks = list(callbacks)
+
+
+class _TrainedToy:
+    """A runnable, under the names the trainer bases use: it has produced nothing until ``train()`` ran."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.experiment_name = "exp"
+        self.run_name = "r"
+        self.metrics_sidecar_path: Optional[str] = str(folder / "metrics.json")
+        self.produced: Dict[str, float] = {}
+        self.attached: Optional[_ToyTrainer] = None
+
+    @property
+    def computed_metrics(self) -> Dict[str, float]:
+        if not self.produced:
+            raise RuntimeError("computed_metrics is only available after run().")
+        return dict(self.produced)
+
+    @property
+    def trainer(self) -> _ToyTrainer:
+        if self.attached is None:  # what a LightningModule raises before a Trainer holds it
+            raise RuntimeError("_TrainedToy is not attached to a `Trainer`.")
+        return self.attached
+
+    def train(self) -> None:
+        self.produced = {"train/loss": 0.25, "val/acc": 0.75}
+        write_metrics_sidecar(self.metrics_sidecar_path, self.produced, self.experiment_name, self.run_name)
+        self.attached = _ToyTrainer(
+            _ReportingCheckpoint(best=str(self.folder / "epoch=1.ckpt"), monitor="val/acc", score=0.75)
+        )
+
+
+class _ZeroDimTensor:
+    """A framework's scalar: not a number, but it becomes one."""
+
+    def __float__(self) -> float:
+        return 0.5
+
+
+def test_final_metrics_are_the_runnables_computed_metrics_as_plain_numbers() -> None:
+    import numpy as np
+
+    class Ran:
+        computed_metrics = {"val/acc": np.float32(0.5), "epochs": 3, "note": "text", "done": True, "matrix": [[1]]}
+
+    assert provenance.final_metrics(Ran()) == {"val/acc": 0.5, "epochs": 3.0}
+
+
+def test_final_metrics_are_empty_until_the_run_computed_some(tmp_path: Path) -> None:
+    """Every trainer base raises there before its run produced a value; a run that failed early ends there too."""
+    assert provenance.final_metrics(_TrainedToy(tmp_path)) == {}
+
+
+@pytest.mark.parametrize("runnable", [object(), types.SimpleNamespace(computed_metrics="not a mapping")])
+def test_an_object_that_reports_no_metrics_has_none(runnable: Any) -> None:
+    assert provenance.final_metrics(runnable) == {}
+
+
+def test_run_outputs_lists_the_checkpoints_the_trainer_reports(tmp_path: Path) -> None:
+    best, last = str(tmp_path / "epoch=3.ckpt"), str(tmp_path / "last.ckpt")
+    toy = _TrainedToy(tmp_path)
+    toy.attached = _ToyTrainer(
+        _ReportingCheckpoint(best=best, last=last, monitor="val/acc", score=_ZeroDimTensor()),
+        _ReportingCheckpoint(best="", last=last),  # saved nothing as its best; its last is the same file
+    )
+
+    assert provenance.run_outputs(toy) == [
+        {"kind": "checkpoint", "path": best, "role": "best", "monitor": "val/acc", "value": 0.5},
+        {"kind": "checkpoint", "path": last, "role": "last"},
+    ]
+
+
+def test_run_outputs_lists_the_sidecar_only_once_it_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``metrics_sidecar_path`` is where a sidecar WOULD go; the run has produced the file or it has not."""
+    monkeypatch.chdir(tmp_path)
+    toy = _TrainedToy(tmp_path)
+    toy.metrics_sidecar_path = "out/metrics.json"  # as a config writes it: relative to the launch directory
+    assert provenance.run_outputs(toy) == []
+
+    write_metrics_sidecar(toy.metrics_sidecar_path, {"val/acc": 0.75}, toy.experiment_name, toy.run_name)
+    assert provenance.run_outputs(toy) == [{"kind": "metrics", "path": str(Path.cwd() / "out" / "metrics.json")}]
+
+
+def test_a_sidecar_an_earlier_run_left_is_not_this_runs_output(tmp_path: Path) -> None:
+    """A config naming one sidecar path for every run finds the last run's file there until it writes its own.
+
+    The sidecar is stamped with the run that wrote it, so the stamp tells the two apart.
+    """
+    toy = _TrainedToy(tmp_path)
+    write_metrics_sidecar(toy.metrics_sidecar_path, {"val/acc": 0.5}, toy.experiment_name, "the_run_before")
+    assert provenance.run_outputs(toy) == []
+
+    toy.train()
+    assert provenance.run_outputs(toy)[-1] == {"kind": "metrics", "path": str(tmp_path / "metrics.json")}
+
+
+def test_a_local_checkpoint_is_recorded_by_its_absolute_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under a tracker's default ``./runs``, a ``pl.Trainer`` reports its checkpoint relative to the launch folder.
+
+    A remote one is the trainer's own word and stays as written.
+    """
+    monkeypatch.chdir(tmp_path)
+    toy = _TrainedToy(tmp_path)
+    toy.metrics_sidecar_path = None
+    toy.attached = _ToyTrainer(
+        _ReportingCheckpoint(best="runs/exp/r/checkpoints/epoch=0-step=4.ckpt", last="s3://bucket/exp/r/last.ckpt")
+    )
+
+    assert provenance.run_outputs(toy) == [
+        {"kind": "checkpoint", "path": str(Path.cwd() / "runs/exp/r/checkpoints/epoch=0-step=4.ckpt"), "role": "best"},
+        {"kind": "checkpoint", "path": "s3://bucket/exp/r/last.ckpt", "role": "last"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "runnable", [object(), types.SimpleNamespace(trainer=object(), metrics_sidecar_path=None)], ids=["bare", "slot"]
+)
+def test_run_outputs_are_empty_for_an_object_that_reports_no_file(runnable: Any) -> None:
+    """Never a raise: a runnable with no trainer, or a `trainer` slot that is no Lightning trainer."""
+    assert provenance.run_outputs(runnable) == []
+
+
+class _PushRecordingTracker(RecordingTracker):
+    """Keeps the manifest document as it stood at every push — what this backend holds."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.pushed: List[Dict[str, Any]] = []
+
+    def log_manifest(self, manifest: Any) -> None:
+        super().log_manifest(manifest)
+        self.pushed.append(yaml.safe_load(manifest.path.read_text()))
+
+
+def test_a_finished_run_has_its_metrics_and_outputs_in_the_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run's ending reads what the runnable produced — one place for every trainer, no call of theirs.
+
+    Before this the manifest ended with ``outputs: []`` and no metrics at all: a tool holding a run could not get
+    from it to the model it trained.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(provenance, "resolve_log_file", lambda: None)
+    tracker = _PushRecordingTracker(experiment_name="exp", run_name="r")
+    toy = _TrainedToy(tmp_path)
+
+    manifest = provenance.log_run_context([tracker], runnable=toy, capture_code=False)
+    assert manifest is not None
+    assert tracker.pushed[0]["metrics"] == {} and tracker.pushed[0]["outputs"] == []
+    with provenance.ending_the_run([tracker], manifest):
+        toy.train()
+
+    written = yaml.safe_load(manifest.path.read_text())
+    assert written["status"] == "success"
+    assert written["metrics"] == {"train/loss": 0.25, "val/acc": 0.75}
+    assert written["outputs"] == [
+        {
+            "kind": "checkpoint",
+            "path": str(tmp_path / "epoch=1.ckpt"),
+            "role": "best",
+            "monitor": "val/acc",
+            "value": 0.75,
+        },
+        {"kind": "metrics", "path": str(tmp_path / "metrics.json")},
+    ]
+    assert tracker.pushed[-1] == written, "the backend holds what is on disk"
+
+
+def test_a_second_ending_adds_only_what_is_new(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Lightning fit followed by its test pass reaches the ending twice."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(provenance, "resolve_log_file", lambda: None)
+    tracker = RecordingTracker(experiment_name="exp", run_name="r")
+    toy = _TrainedToy(tmp_path)
+    manifest = provenance.log_run_context([tracker], runnable=toy, capture_code=False)
+    assert manifest is not None
+    toy.train()
+
+    provenance.capture_log_file([tracker], manifest=manifest)
+    toy.produced["test/acc"] = 0.5
+    provenance.capture_log_file([tracker], manifest=manifest)
+
+    assert manifest.section("metrics") == {"train/loss": 0.25, "val/acc": 0.75, "test/acc": 0.5}
+    assert [entry["kind"] for entry in manifest.section("outputs")] == ["checkpoint", "metrics"]
+
+
+def test_a_run_that_raises_keeps_what_it_had_produced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed run's checkpoint is still on disk; its manifest says ``failed`` and names it."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(provenance, "resolve_log_file", lambda: None)
+    tracker = RecordingTracker(experiment_name="exp", run_name="r")
+    toy = _TrainedToy(tmp_path)
+    manifest = provenance.log_run_context([tracker], runnable=toy, capture_code=False)
+    assert manifest is not None
+
+    with pytest.raises(RuntimeError, match="after the last epoch"):
+        with provenance.ending_the_run([tracker], manifest):
+            toy.train()
+            raise RuntimeError("after the last epoch")
+
+    written = yaml.safe_load(manifest.path.read_text())
+    assert written["status"] == "failed"
+    assert written["metrics"] == {"train/loss": 0.25, "val/acc": 0.75}
+    assert [entry["kind"] for entry in written["outputs"]] == ["checkpoint", "metrics"]
+
+
+def test_a_run_that_produced_nothing_ends_with_both_sections_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(provenance, "resolve_log_file", lambda: None)
+    tracker = RecordingTracker(experiment_name="exp", run_name="r")
+    manifest = provenance.log_run_context([tracker], runnable=_TrainedToy(tmp_path), capture_code=False)
+    assert manifest is not None
+
+    provenance.capture_log_file([tracker], manifest=manifest, status="failed")
+
+    written = yaml.safe_load(manifest.path.read_text())
+    assert written["metrics"] == {} and written["outputs"] == []

@@ -250,6 +250,35 @@ def test_round_trip_against_real_aim(tmp_path: Path) -> None:
     assert "stage=smoke" in list(run.props.tags)
 
 
+def test_the_metrics_and_outputs_sections_reach_real_aim_beside_its_own_metrics(tmp_path: Path) -> None:
+    """A run value named ``metrics`` sits beside Aim's tracked metric sequences and hides neither.
+
+    Only real Aim proves it: ``run["metrics"]`` reads the manifest's section back, ``run.metrics()`` still
+    iterates the sequences, and Aim's own ``run.metrics[...]`` query still answers from the sequences.
+    """
+    aim = pytest.importorskip("aim")
+    from matrainer.tracking.manifest import RunManifest
+
+    repo_dir = tmp_path / "repo"
+    tracker = AimTracker(experiment_name="proj", run_name="r", save_dir=str(repo_dir), log_system_metrics=False)
+    tracker.log_metrics({"val/acc": 0.75}, step=0)
+    m = RunManifest(run_dir=tmp_path / "run", handle_interrupts=False)
+    m.set("metrics", {"val/acc": 0.75})
+    m.record_output("/w/epoch=0.ckpt", role="best")
+    tracker.log_manifest(m)
+    tracker.finalize("success")
+
+    repo = aim.Repo(str(repo_dir))
+    repo._recreate_index()
+    (run,) = list(repo.iter_runs())
+    assert dict(run["metrics"]) == {"val/acc": 0.75}
+    assert [dict(entry) for entry in run["outputs"]] == [
+        {"kind": "checkpoint", "path": "/w/epoch=0.ckpt", "role": "best"}
+    ]
+    assert sorted({metric.name for metric in run.metrics()}) == ["val/acc"]
+    assert len(list(repo.query_runs("run.metrics['val/acc'].last > 0.5", report_mode=0).iter_runs())) == 1
+
+
 def test_log_manifest_projects_the_sections_as_run_values(fake_aim: Any, tmp_path: Path) -> None:
     """Aim's native slot is a structured run value, which its UI can filter and compare."""
     from matrainer.tracking.manifest import RunManifest

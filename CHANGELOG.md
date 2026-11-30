@@ -63,6 +63,13 @@ All notable changes to this project are documented here. The format follows
   record, are refused when the package is written
   ([`docs/model-packages.md`](https://github.com/Gearlux/matrainer/blob/main/docs/model-packages.md)). Every
   `ModelStage` is now named with its `per`, so rows a `Derive` kept around one are computed once more.
+- **A run's manifest records what the run produced** — a new `metrics` section holds the run's final scalar metrics,
+  and `outputs` lists the checkpoints the trainer reports (a `pl.Trainer`'s best and last, the best one with its
+  `monitor` and value; the torch loop's `model.pt`) and the metrics sidecar this run wrote. `capture_log_file` fills
+  both when the run ends (`RunManifest.capture_results()`), from the runnable `log_run_context` was given, so a tool
+  goes from a run to its model. `outputs` used to stay empty and the final metrics were not in the manifest.
+  `MANIFEST_VERSION` stays 1
+  ([`docs/run-manifest.md`](https://github.com/Gearlux/matrainer/blob/main/docs/run-manifest.md#what-the-run-produced-metrics-and-outputs)).
 
 ## [0.1.0a3] — 2026-11-26
 
