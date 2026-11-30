@@ -21,14 +21,17 @@ import math
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Sequence, Tuple
 
 import numpy as np
 import pytest
 from confluid import PartialClass, configurable
 from recordstream.algorithm import Input, Output, Param
+from recordstream.core.stream import Stream
 from recordstream.items import Boxes, Image
 from recordstream.ops.derive import Derive
+from recordstream.ops.structure import BoxesToRecords, box_rows
+from recordstream.record_id import MADE_FROM, PARENT_ID, RECORD_ID
 from recordstream.storage.derived import DerivedStore
 
 from matrainer.record_metrics import (
@@ -595,6 +598,282 @@ class TestATruthReadingMetricInsideAKeepingOp:
         stricter = SmallObjectRecall(iou=0.95, keys={"target": "annotated"})
         graph = [_keeping(CannedDetector(), SmallObjectRecall(), OnlyPredictions(), stricter)]
         assert [found["target"] for found in kept_truth_metrics(graph)] == ["target", "annotated"]
+
+
+# ---------------------------------------------------------------------------
+# A row per box: a record per box (recordstream's BoxesToRecords), scored like any record
+# ---------------------------------------------------------------------------
+def _hits(found: Boxes, truth: Boxes, iou: float) -> np.ndarray:
+    """``[detection, annotated box]``: the detection is of the box's class and overlaps it by at least ``iou``."""
+    found_boxes = np.asarray(found.boxes, dtype=float).reshape(-1, 4)
+    truth_boxes = np.asarray(truth.boxes, dtype=float).reshape(-1, 4)
+    if not len(found_boxes) or not len(truth_boxes):
+        return np.zeros((len(found_boxes), len(truth_boxes)), dtype=bool)
+    same = np.asarray(found.labels, dtype=int).reshape(-1, 1) == np.asarray(truth.labels, dtype=int).reshape(1, -1)
+    return np.asarray(same & (_overlap(found_boxes, truth_boxes) >= iou))
+
+
+@configurable(task="detection", role="metric")
+class SmallObjectsCovered(SmallObjectRecall):
+    """:class:`SmallObjectRecall` counted one object at a time: an object is found when a detection of its class
+    overlaps it by ``iou``, whether or not that detection found another object too. A picture's row is then the sum
+    of its annotated boxes' rows, so it is read per box of ``target``."""
+
+    per_box = "target"
+
+    def compute(self) -> Dict[str, Any]:
+        truth = np.asarray(self.target.boxes, dtype=float).reshape(-1, 4)
+        small = np.maximum(truth[:, 2] - truth[:, 0], truth[:, 3] - truth[:, 1]) < self.max_side
+        found = _hits(self.predictions, self.target, self.iou).any(axis=0)
+        objects, hits = int(small.sum()), int((small & found).sum())
+        return {"small_objects": objects, "small_found": hits, "small_missed": objects - hits}
+
+
+@configurable(task="detection", role="metric")
+class StrayDetections(RecordMetric):
+    """Of the detections, how many overlap no annotated box of their class by ``iou`` — each detection on its own, so
+    a picture's row is the sum of its detections' rows and it is read per box of ``predictions``."""
+
+    per_box = "predictions"
+    iou: float = Param(default=0.5, doc="The overlap with an annotated box of its class that makes a detection true.")
+    predictions: Boxes = Input(doc="The detections.")
+    target: Boxes = Input(doc="The annotated boxes.")
+    detections: int = Output(doc="Detections.")
+    stray: int = Output(doc="Those that overlap no annotated box of their class.")
+
+    def compute(self) -> Dict[str, Any]:
+        hits = _hits(self.predictions, self.target, self.iou)
+        return {"detections": int(hits.shape[0]), "stray": int((~hits.any(axis=1)).sum())}
+
+    def fold(self, rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
+        detections = sum(row["detections"] for row in rows)
+        stray = sum(row["stray"] for row in rows)
+        return {"precision": (detections - stray) / detections if detections else float("nan")}
+
+
+#: Pictures where a box read alone may not add up to its picture: the known answer, and three more.
+CASES: Dict[str, Dict[str, Dict[str, Boxes]]] = {
+    "the known answer": RECORDS,
+    "two annotated boxes under one detection": {
+        "d": {
+            "target": Boxes(boxes=[[10, 10, 30, 30], [11, 11, 31, 31]], labels=[0, 0]),
+            "predictions": Boxes(boxes=[[10, 10, 30, 30]], labels=[0], scores=[0.9]),
+        }
+    },
+    "a picture without annotated boxes": {
+        "e": {
+            "target": Boxes(boxes=[], labels=[]),
+            "predictions": Boxes(boxes=[[10, 10, 30, 30]], labels=[0], scores=[0.9]),
+        }
+    },
+    "two detections on one annotated box": {
+        "f": {
+            "target": Boxes(boxes=[[10, 10, 30, 30]], labels=[0]),
+            "predictions": Boxes(boxes=[[10, 10, 30, 30], [11, 11, 31, 31]], labels=[0, 0], scores=[0.9, 0.8]),
+        }
+    },
+}
+
+#: The other side of a box's record: what it is handed whole beside its one box.
+_OTHER = {"target": "predictions", "predictions": "target"}
+
+
+def _per_box(boxes: str, pictures: Mapping[str, Mapping[str, Boxes]]) -> List[Dict[str, Any]]:
+    """A record per box of ``boxes`` of each picture, the other set handed whole — the recipe of the docs."""
+    make = BoxesToRecords(boxes=boxes, keep=[_OTHER[boxes]], output=boxes)
+    return [made for key, entries in pictures.items() for made in make({RECORD_ID: key, **entries})]
+
+
+def _scored(metric: RecordMetric, records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Each record's row, the metric run as the op it is."""
+    return [{name: scored[name] for name in metric.produces} for scored in map(metric, map(dict, records))]
+
+
+def _value(metric: RecordMetric, rows: Sequence[Mapping[str, Any]]) -> float:
+    (value,) = metric.fold(rows).values()
+    return value
+
+
+def _kept_per_box(root: Path, metric: RecordMetric, boxes: str) -> Tuple[List[Dict[str, Any]], Derive]:
+    """The three known pictures through a kept model, a record per box of ``boxes`` and a kept metric after it."""
+    store = DerivedStore(root=str(root))
+    rows = Derive(ops=[metric], outputs=list(metric.produces), store=store)
+    ops = [
+        Derive(ops=[CannedDetector()], outputs=["predictions"], store=store),
+        BoxesToRecords(boxes=boxes, keep=[_OTHER[boxes]], output=boxes),
+        rows,
+    ]
+    pictures = [{RECORD_ID: key, "target": entries["target"]} for key, entries in RECORDS.items()]
+    made = list(Stream(source=pictures, ops=ops))
+    rows.close()
+    store.close()
+    return made, rows
+
+
+class TestARowPerBox:
+    """A record per box is a record: a metric gives it a row, a ``Derive`` keeps the row under the box's id, and
+    ``kept_rows`` / ``fold`` / ``folded`` read it as any row. Measured before a line of this was written: it works
+    by composition. What does not hold by itself is the value: see the next class."""
+
+    def test_a_record_per_annotated_box_gives_a_row_kept_under_the_boxs_id(
+        self, tmp_path: Path, model_runs: Dict[str, int]
+    ) -> None:
+        metric = SmallObjectsCovered()
+        made, rows = _kept_per_box(tmp_path, metric, "target")
+        ids = [record[RECORD_ID] for record in made]
+        assert ids == ["a@target.0", "a@target.1", "a@target.2", "b@target.0", "c@target.0", "c@target.1"]
+        assert [record[PARENT_ID] for record in made] == ["a", "a", "a", "b", "c", "c"]
+        assert [(record["small_objects"], record["small_found"]) for record in made] == [
+            (1, 1),
+            (1, 1),
+            (0, 0),  # the 100-pixel object is not small
+            (1, 0),
+            (1, 1),
+            (1, 0),  # detected as the wrong class
+        ]
+        # The rows are kept under the per-box step AND the kept predictions it follows: the name each record carries.
+        (producer,) = {record[MADE_FROM].name for record in made}
+        assert producer != rows.producer
+        store = DerivedStore(root=str(tmp_path))
+        missed = store.table(producer, "small_missed")
+        assert sorted(missed.ids()) == sorted(ids)
+        assert sorted(missed.ids(), key=missed.get, reverse=True)[:2] == ["b@target.0", "c@target.1"]  # an app's sort
+        kept = kept_rows(store, producer, metric, ids)
+        assert _value(metric, kept) == pytest.approx(0.6)  # 3 of 5, as over the three pictures' rows
+        assert _value(metric, kept_rows(store, producer, metric, ["c@target.0", "c@target.1"])) == pytest.approx(0.5)
+        assert folded([rows], made) == [
+            {"metric": "SmallObjectsCovered", "name": "small_object_recall", "value": pytest.approx(0.6), "records": 6}
+        ]
+        again, _ = _kept_per_box(tmp_path, metric, "target")
+        assert model_runs["count"] == 3, "the second run read the predictions and the rows"
+        assert [record["small_found"] for record in again] == [record["small_found"] for record in made]
+
+    def test_a_record_per_detection_gives_a_row_kept_under_the_detections_id(
+        self, tmp_path: Path, model_runs: Dict[str, int]
+    ) -> None:
+        metric = StrayDetections()
+        made, _ = _kept_per_box(tmp_path, metric, "predictions")
+        ids = [record[RECORD_ID] for record in made]
+        assert ids == [
+            "a@predictions.0",
+            "a@predictions.1",
+            "a@predictions.2",
+            "b@predictions.0",
+            "c@predictions.0",
+            "c@predictions.1",
+        ]
+        assert [record["stray"] for record in made] == [0, 0, 0, 1, 0, 1]
+        (producer,) = {record[MADE_FROM].name for record in made}
+        kept = kept_rows(DerivedStore(root=str(tmp_path)), producer, metric, ids)
+        assert _value(metric, kept) == pytest.approx(4 / 6)
+        assert _value(metric, _scored(metric, [{**entries} for entries in RECORDS.values()])) == pytest.approx(4 / 6)
+
+    @pytest.mark.parametrize("case", sorted(CASES))
+    @pytest.mark.parametrize(
+        ("metric", "boxes", "expected"),
+        [
+            (
+                SmallObjectsCovered(),
+                "target",
+                {
+                    "the known answer": 0.6,
+                    "two annotated boxes under one detection": 1.0,
+                    "a picture without annotated boxes": float("nan"),
+                    "two detections on one annotated box": 1.0,
+                },
+            ),
+            (
+                StrayDetections(),
+                "predictions",
+                {
+                    "the known answer": 4 / 6,
+                    "two annotated boxes under one detection": 1.0,
+                    "a picture without annotated boxes": 0.0,
+                    "two detections on one annotated box": 1.0,
+                },
+            ),
+        ],
+        ids=["per annotated box", "per detection"],
+    )
+    def test_the_fold_over_box_rows_is_the_fold_over_picture_rows(
+        self, case: str, metric: RecordMetric, boxes: str, expected: Dict[str, float]
+    ) -> None:
+        """Measured on four cases (2026-11-30)."""
+        pictures = CASES[case]
+        by_picture = _value(metric, _scored(metric, [dict(entries) for entries in pictures.values()]))
+        by_box = _value(metric, _scored(metric, _per_box(boxes, pictures)))
+        wanted = expected[case]
+        if math.isnan(wanted):  # nothing to count: no rows per box, a row of zeros per picture
+            assert math.isnan(by_picture) and math.isnan(by_box)
+        else:
+            assert by_picture == pytest.approx(wanted) and by_box == pytest.approx(wanted)
+
+
+class TestAMetricIsReadPerBoxOnlyWhereItAddsUp:
+    """A box's record holds ONE box of one set and the other set whole. A metric that matches the boxes with each
+    other — a detection finds at most one annotated box — cannot see from there what the picture's other boxes take,
+    so its value per box is another value. It is refused on a box's record unless it declares ``per_box``: the input
+    whose boxes its row adds up over."""
+
+    def test_a_metric_that_matches_boxes_gives_another_value_per_box(self) -> None:
+        """Why: one detection over two annotated boxes finds one of them per picture, and each of them per box."""
+        metric, (picture,) = SmallObjectRecall(), CASES["two annotated boxes under one detection"].values()
+        assert metric.fold([metric.run(**picture)]) == {"small_object_recall": 0.5}
+        alone = [metric.run(predictions=picture["predictions"], target=box) for box in box_rows(picture["target"])]
+        assert metric.fold(alone) == {"small_object_recall": 1.0}
+
+    def test_it_is_refused_on_a_boxs_record_in_words(self) -> None:
+        box, _ = _per_box("target", CASES["two annotated boxes under one detection"])
+        with pytest.raises(ValueError) as refused:
+            SmallObjectRecall()(box)
+        assert str(refused.value) == (
+            "SmallObjectRecall is not read per box: the record 'd@target.0' is box 0 of 'target', and "
+            "SmallObjectRecall declares no `per_box`. Read alone, a box loses what the other boxes of its picture "
+            "take: one detection over two annotated boxes finds both per box and one per picture. Score the "
+            "pictures' records, before BoxesToRecords. A metric whose row for a picture is the sum of its rows for "
+            "that picture's boxes of one input declares that input as `per_box`."
+        )
+
+    def test_a_metric_read_per_box_of_its_other_input_is_refused(self) -> None:
+        """Counted per detection, an object is counted once for every detection of its picture."""
+        detection = _per_box("predictions", {"a": RECORDS["a"]})[0]
+        with pytest.raises(ValueError) as refused:
+            SmallObjectsCovered()(detection)
+        assert str(refused.value) == (
+            "SmallObjectsCovered is read per box of its 'target' input, which it reads from the entry 'target', and "
+            "the record 'a@predictions.0' is a box of the entry 'predictions'. Read it on a record per box of "
+            "'target' that holds its box under that same entry: BoxesToRecords(boxes: target, output: target)."
+        )
+        assert StrayDetections()(detection)["stray"] == 0, "the metric that adds up over detections reads it"
+
+    def test_a_box_held_under_another_entry_than_its_set_is_refused(self) -> None:
+        """The record's id names the set its box came from; the metric must read its box from that entry."""
+        (box,) = BoxesToRecords(boxes="target", keep=["predictions"])({RECORD_ID: "b", **RECORDS["b"]})
+        with pytest.raises(ValueError, match="from the entry 'box', and the record 'b@target.0' is a box of the entry"):
+            SmallObjectsCovered(keys={"target": "box"})(box)
+
+    def test_a_picture_and_a_record_made_from_it_that_is_no_box_are_read_as_before(self) -> None:
+        picture = {RECORD_ID: "d", **CASES["two annotated boxes under one detection"]["d"]}
+        assert SmallObjectRecall()(picture)["small_found"] == 1
+        crop = {**picture, RECORD_ID: "d@crop", PARENT_ID: "d"}
+        assert SmallObjectRecall()(crop)["small_found"] == 1
+
+    def test_per_box_names_an_input(self) -> None:
+        with pytest.raises(
+            TypeError, match=r"Misnamed: per_box names 'targets', which is not an input; the inputs are "
+        ):
+
+            class Misnamed(RecordMetric):
+                per_box = "targets"
+                predictions: Boxes = Input(doc="The detections.")
+                target: Boxes = Input(doc="The annotated boxes.")
+
+    def test_a_slot_may_not_be_named_per_box(self) -> None:
+        with pytest.raises(TypeError, match="Clashing: the slot name 'per_box' is taken by RecordMetric"):
+
+            class Clashing(RecordMetric):
+                predictions: Boxes = Input(doc="The detections.")
+                per_box: str = Param(default="target", doc="Not a name a slot may take.")  # type: ignore[misc]
 
 
 # ---------------------------------------------------------------------------

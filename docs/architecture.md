@@ -1794,3 +1794,76 @@ several-processes refusal of the Hugging Face adapter, after a measured run; a f
 fastai reads names after a batch. What you may not do: average per-batch values where a fold is meant; write the
 per-record split a second time in an adapter; score a slot entry that is not a record metric in a base's default
 hooks; or put an object that is not JSON into a Keras metric's config.
+
+## 20. A row per box is a row of a box's record, read only by a metric that adds up over that set (2026-11-30)
+
+### Context
+
+Record 16 gave a metric a row per record. The apps list records and sort them by a column, so a row per box would
+let them list boxes: the objects missed first, the false alarms first. recordstream's `BoxesToRecords` already made
+a record per box (`<picture>@<entry>.<place>`, holding one box of one set and the other set whole), and a `Derive`
+after it keeps a value per box, named after the kept step before it.
+
+Measured before any code: by composition it already worked. A metric scored each box's record; a `Derive` kept the
+row under the box's id; `kept_rows` read it back with box ids, given the name the records carry (`made_from`) rather
+than the `Derive`'s own `producer`; `fold` and `folded` folded the rows. Nothing in matrainer reads an id.
+
+What did not hold by itself is the value. A box's record shows one box of its set, so a metric that matches the
+boxes with each other cannot see what the picture's other boxes take. Measured on 2026-11-30:
+
+- A recall where one detection finds at most one annotated box gave 0.6 both ways on the known answer, but 0.5 per
+  picture and 1.0 per box for two annotated boxes under one detection.
+- A precision where one annotated box makes at most one detection true gave 0.5 per picture and 1.0 per detection
+  for two detections on one annotated box. On a real detector (a torchvision Faster R-CNN v2 with its COCO weights,
+  one picture, four hand-drawn boxes, the score cut at 0.05) it gave 0.4 per picture and 0.5 per detection: a
+  second cat box on one cat.
+- Read per box of the wrong set, the known answer's recall gave 0.27 (0.6 per picture) and the precision 0.29 (0.67).
+- A picture without annotated boxes gave no box record and no row; its row of zeros changed no sum.
+
+### Decision
+
+Composition stays the mechanism: no op, no store, no id spelling in matrainer. What was added is a declaration and a
+refusal, so the difference cannot pass unseen.
+
+- **`RecordMetric.per_box`** (a class attribute, blank by default) names the input whose boxes the row adds up over:
+  a picture's row is the sum of its rows for each box of that input read alone, and the fold reads rows only
+  through such sums. A name that is no input is refused when the class is defined; a slot may not be named so.
+- **The op refuses a box's record it is not read per box of.** `RecordMetric.__call__` asks recordstream's new
+  `box_of(record)` which box a record is (by its id and its parent's id). A metric with no `per_box` is refused on
+  every box's record; one with a `per_box` is refused unless it reads that input from the entry the box's set was
+  under. `run()`, `batch_rows` and the training adapters see no records and are not touched.
+- **Refused by default.** The other way — a metric says it CANNOT be read per box — leaves every metric that forgets
+  it giving another value per box, without a word. That is the failure the 2026-11-28 choice (record 16's
+  annotation edits) ruled out for a setting that fails silently when forgotten.
+- **The box must stay under its set's entry** (`BoxesToRecords(output=boxes)`). The record's id names the set its box
+  came from, not the entry the box was written to; asking for one entry is what lets the check be exact.
+
+### Consequences
+
+`SmallObjectRecall`, the example of record 16, is refused per box: it matches detections with objects. A metric
+written to be read per box counts each box on its own (`ObjectsCovered`: an object is covered when any detection of
+its class overlaps it; `StrayDetections`: a detection is stray when it overlaps no annotated box of its class). Both
+gave the same value both ways on the four test pictures and on the real picture at the cuts 0.5 and 0.05.
+
+`per_box` is a promise the code cannot check. A fold that divides by the number of rows (a mean per record) breaks
+it, and so does a row that depends on the other boxes. Rows kept while a class declared `per_box` are still read
+back after the declaration is removed (checked 2026-11-30): a `Derive` names its ops by class and settings, not by
+class attributes. A new setting of that metric is computed, and refused.
+
+### Example
+
+```python
+made = list(Stream(source=[picture], ops=[kept_model, BoxesToRecords(boxes="target", keep=["predictions"],
+                                                                      output="target"), rows]))
+[record["record_id"] for record in made]     # ['cats#cats.png@target.0', … '@target.3']
+metric.fold(kept_rows(store, made[0]["made_from"].name, metric, [r["record_id"] for r in made]))
+# {'coverage': 1.0}
+SmallObjectRecall()(made[0])                # ValueError: SmallObjectRecall is not read per box: …
+```
+
+### What you may change
+
+A row per box computed from the picture's own matching (a metric that writes each box's numbers from the whole
+picture), which would let a matching metric be read per box; telling apps which metrics may be read per box
+(`list_metrics`). What you may not do: let a metric without `per_box` score a box's record; read a box's set from an
+id in matrainer; or make a box record of matrainer's own.

@@ -47,6 +47,14 @@ a dataset write, and the two values a training loop hands a metric.
 **Each output is a plain number and a column of its own.** It is one record entry, so it is one table of a
 derived store: what an app filters and sorts on.
 
+**A row per box is a row of a box's record.** recordstream's ``BoxesToRecords`` makes a record per box, named
+``<picture>@<entry>.<place>``, holding one box of one set and the other set whole; a metric scores it, a ``Derive``
+keeps its row under the box's id, and :func:`kept_rows`, :func:`folded` and ``fold`` read it as any row. Its value
+is the pictures' value only where the picture's row is the SUM of its boxes' rows: a metric that matches the boxes
+with each other is not (one detection over two annotated boxes finds both per box and one per picture, measured
+2026-11-30). So a metric is read on a box's record only when it says so — :attr:`RecordMetric.per_box`, the input
+whose boxes it adds up over — and refused there in words otherwise.
+
 **Why matrainer.** The same argument as :mod:`matrainer.metric_slots` beside it: this is the metrics
 vocabulary. The module imports confluid and recordstream's algorithm only — no ML framework — so a
 framework-free loop and an app use it as they are; the torchmetrics side lives in :mod:`matrainer.torch`.
@@ -57,15 +65,16 @@ import dataclasses
 import math
 from dataclasses import dataclass
 from numbers import Real
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Union, get_args
 
 from confluid import flow
 from confluid.fluid import Fluid
 from confluid.registry import get_registry, marks
 from loggair import get_logger
 from recordstream.algorithm import Algorithm, AlgorithmSlot, algorithm_spec
-from recordstream.items import item_types
+from recordstream.items import Record, item_types
 from recordstream.ops.contract import ANY_TYPE
+from recordstream.record_id import RECORD_ID, box_of
 
 if TYPE_CHECKING:  # annotation only: the store is handed in, never built here
     from recordstream.storage.derived import DerivedStore
@@ -95,7 +104,7 @@ PREDICTIONS = "predictions"
 TARGET = "target"
 
 #: Names a slot of a metric may not take, beyond the ones an ``Algorithm`` already reserves.
-_OWN_NAMES = frozenset({"fold"})
+_OWN_NAMES = frozenset({"fold", "per_box"})
 
 
 class RecordMetric(Algorithm):
@@ -106,8 +115,17 @@ class RecordMetric(Algorithm):
     ``Output``. ``compute(self)`` gives one record's row; :meth:`fold` gives the value over any set of rows.
 
     As an op a metric reads its inputs from the record entries of the same names and adds its outputs
-    (``keys`` names other entries). ``run(predictions=..., target=...)`` gives the row without a record.
+    (``keys`` names other entries). ``run(predictions=..., target=...)`` gives the row without a record. On a
+    record per box (recordstream's ``BoxesToRecords``) it runs only when :attr:`per_box` names the input that box
+    is of.
     """
+
+    #: The input whose boxes the row adds up over (``"target"``, ``"predictions"``); blank for none. Naming one says:
+    #: a picture's row is the sum of its rows for that input's boxes, each read alone with the other input whole,
+    #: and :meth:`fold` reads rows only through such sums — so folding the rows of a record per box of that input
+    #: gives what folding the pictures' rows gives. As an op the metric then reads a record per box of that input
+    #: and refuses any other box's record; blank refuses every box's record.
+    per_box: ClassVar[str] = ""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         taken = sorted(
@@ -118,6 +136,18 @@ class RecordMetric(Algorithm):
                 f"{cls.__name__}: the slot name {taken[0]!r} is taken by RecordMetric itself; rename the slot"
             )
         super().__init_subclass__(**kwargs)
+        inputs = sorted(slot.name for slot in algorithm_spec(cls).inputs)
+        if cls.per_box and cls.per_box not in inputs:
+            raise TypeError(
+                f"{cls.__name__}: per_box names {cls.per_box!r}, which is not an input; the inputs are {inputs}"
+            )
+
+    def __call__(self, record: Record) -> Record:
+        """As recordstream's op — refused, in words, on a box's record it is not read per box of (:attr:`per_box`)."""
+        refusal = _per_box_refusal(self, record)
+        if refusal:
+            raise ValueError(refusal)
+        return super().__call__(record)
 
     def fold(self, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, float]:
         """The metric's value over ``rows``, by name.
@@ -130,6 +160,36 @@ class RecordMetric(Algorithm):
             f"{type(self).__name__} must implement fold(rows) — the value over any set of rows, each row "
             "holding the outputs of compute() by name"
         )
+
+
+def _per_box_refusal(metric: RecordMetric, record: Record) -> str:
+    """Why ``metric`` may not score ``record``, a box's record of a set it is not read per box of; ``""`` when it may.
+
+    The box is the one recordstream names (``box_of``: the entry its set was under in the picture). A metric that
+    reads it must read its :attr:`RecordMetric.per_box` input from that same entry: a box's record then holds the
+    box where its set was, and the metric's other input is the picture's whole set.
+    """
+    found = box_of(record)
+    if found is None:
+        return ""
+    entry, place = found
+    name, record_id, per_box = type(metric).__name__, record.get(RECORD_ID), type(metric).per_box
+    if not per_box:
+        return (
+            f"{name} is not read per box: the record {record_id!r} is box {place} of {entry!r}, and {name} declares "
+            "no `per_box`. Read alone, a box loses what the other boxes of its picture take: one detection over two "
+            "annotated boxes finds both per box and one per picture. Score the pictures' records, before "
+            "BoxesToRecords. A metric whose row for a picture is the sum of its rows for that picture's boxes of one "
+            "input declares that input as `per_box`."
+        )
+    own = str((metric.keys or {}).get(per_box, per_box))
+    if own == entry:
+        return ""
+    return (
+        f"{name} is read per box of its {per_box!r} input, which it reads from the entry {own!r}, and the record "
+        f"{record_id!r} is a box of the entry {entry!r}. Read it on a record per box of {own!r} that holds its box "
+        f"under that same entry: BoxesToRecords(boxes: {own}, output: {own})."
+    )
 
 
 @dataclass(frozen=True)

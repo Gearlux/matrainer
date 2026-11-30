@@ -270,6 +270,163 @@ folded(graph_ops, [record for record in kept if record["small_missed"] > 0])
 
 No record is read and no model runs.
 
+## A row per box
+
+A row is per record. For a row per box, make each box a record of its own with recordstream's `BoxesToRecords`
+([A record per box](https://github.com/Gearlux/recordstream/blob/main/docs/sources.md#a-record-per-box-boxestorecords)).
+A box's record holds one box of one set, the other set whole, and an id of its own: `<picture>@<entry>.<place>`.
+A metric scores it like any record, a `Derive` keeps its row under the box's id, and `fold`, `kept_rows` and
+`folded` read those rows like any rows. An app's list of records then lists boxes, and sorts them by a column.
+
+The value over box rows is the value over picture rows only when a picture's row is the SUM of its boxes' rows.
+So a metric says which set of boxes its row adds up over, with `per_box`:
+
+```python
+@configurable(task="detection", role="metric")
+class ObjectsCovered(RecordMetric):
+    per_box = "target"                      # a picture's row is the sum of its annotated boxes' rows
+    iou: float = Param(default=0.5, doc="The overlap a detection of the object's class needs.")
+    predictions: Boxes = Input(doc="The detections.")
+    target: Boxes = Input(doc="The annotated boxes.")
+    objects: int = Output(doc="Annotated objects.")
+    covered: int = Output(doc="Those a detection of their class overlaps by `iou`.")
+
+    def compute(self):
+        found = hits(self.predictions, self.target, self.iou).any(axis=0)    # one per annotated box
+        return {"objects": len(found), "covered": int(found.sum())}
+
+    def fold(self, rows):
+        objects = sum(row["objects"] for row in rows)
+        return {"coverage": sum(row["covered"] for row in rows) / objects if objects else float("nan")}
+```
+
+`hits` is your own: `[detection, annotated box]`, true where the detection is of the box's class and overlaps it by
+`iou`. An annotated box is covered whatever the other boxes do, so its row needs nothing but itself and the
+detections. Its twin about detections, `StrayDetections` (`per_box = "predictions"`), counts the detections that
+overlap no annotated box of their class, and folds to a precision.
+
+### The recipe
+
+A record per annotated box, after the model's kept answer:
+
+```yaml
+ops:
+  - !class:recordstream.ops.derive.Derive          # the model's answer, kept per picture
+    store: !ref:store
+    outputs: [predictions]
+    files: [runs/package/weights/model.pt]
+    ops:
+      - !class:matrainer.model_package.ModelPackage {path: runs/package}
+  - !class:recordstream.ops.structure.BoxesToRecords
+    boxes: target              # a record per annotated box ...
+    keep: [predictions]        # ... with the picture's detections whole
+    output: target             # the box stays under the entry its set was under
+  - !class:recordstream.ops.derive.Derive          # a row per box, kept under the box's id
+    store: !ref:store
+    outputs: [objects, covered]
+    ops:
+      - !class:myproject.metrics.ObjectsCovered {iou: 0.5}
+```
+
+A record per detection is `boxes: predictions`, `keep: [target]`, `output: predictions`. Where annotations are
+edited, leave the last `Derive` out and run the metric alone ([Where the annotations change](#where-the-annotations-change)).
+
+The rows are kept under the name each box's record carries, `made_from`: they follow the model's kept answer
+(recordstream's [`Derive`](https://github.com/Gearlux/recordstream/blob/main/docs/storage.md#what-was-computed-from-records-derivedstore)).
+So `kept_rows` takes that name, not the last `Derive`'s own `producer`:
+
+```python
+from recordstream.core.stream import Stream
+from recordstream.record_id import MADE_FROM, RECORD_ID
+
+from matrainer.record_metrics import folded, kept_rows
+
+made = list(Stream(source=pictures, ops=ops))
+ids = [record[RECORD_ID] for record in made]
+producer = made[0][MADE_FROM].name
+metric.fold(kept_rows(store, producer, metric, ids))
+folded(ops, made)                           # 'records' counts the boxes
+```
+
+### On a real detector
+
+A torchvision Faster R-CNN (`fasterrcnn_resnet50_fpn_v2` with its COCO weights) as a model package, on one picture
+of two cats and two remotes on a couch (its record named `cats#cats.png`), with four boxes drawn by hand. It gave
+five detections at the package's cut of 0.5: the two cats, the two remotes and the couch. The rows, measured
+2026-11-30:
+
+```text
+cats#cats.png@target.0       {"objects": 1, "covered": 1}
+cats#cats.png@target.1       {"objects": 1, "covered": 1}
+cats#cats.png@target.2       {"objects": 1, "covered": 1}
+cats#cats.png@target.3       {"objects": 1, "covered": 1}
+cats#cats.png@predictions.0  {"detections": 1, "stray": 0}
+cats#cats.png@predictions.1  {"detections": 1, "stray": 0}
+cats#cats.png@predictions.2  {"detections": 1, "stray": 0}
+cats#cats.png@predictions.3  {"detections": 1, "stray": 1}      the couch: not annotated
+cats#cats.png@predictions.4  {"detections": 1, "stray": 0}
+```
+
+`folded` gave a coverage of 1.0 over 4 records and a precision of 0.8 over 5, the values of the picture's own row.
+A second run read the model's kept answer: the model step took 0.11 s instead of 2.59 s.
+
+### Measured: where a box read alone differs
+
+The two folds were compared on 2026-11-30 for two metrics that match the boxes with each other — a recall where one
+detection finds at most one annotated box (`SmallObjectRecall` above) and a precision where one annotated box makes
+at most one detection true:
+
+| picture | metric, read per | per picture | per box |
+| --- | --- | --- | --- |
+| records a, b and c of the known answer | recall, per annotated box | 0.6 | 0.6 |
+| two annotated boxes under one detection | recall, per annotated box | 0.5 | 1.0 |
+| two detections on one annotated box | precision, per detection | 0.5 | 1.0 |
+| the real picture, cut at 0.05: a second cat box on one cat | precision, per detection | 0.4 | 0.5 |
+| records a, b and c | recall, per detection | 0.6 | 0.27 |
+| records a, b and c | precision, per annotated box | 0.67 | 0.29 |
+
+Read alone, a box does not see what the other boxes of its picture take. And a metric read per box of the wrong set
+counts the other set once for every box. A picture without annotated boxes gave no box record and so no row; its
+picture row of zeros changed neither value.
+
+`ObjectsCovered` and `StrayDetections` gave the same value both ways on four test pictures and on the real picture
+at both cuts:
+
+| picture | `ObjectsCovered` | `StrayDetections` |
+| --- | --- | --- |
+| records a, b and c | 0.67 | 0.67 |
+| two annotated boxes under one detection | 1.0 | 1.0 |
+| a picture without annotated boxes | no value | 0.0 |
+| two detections on one annotated box | 1.0 | 1.0 |
+| the real picture, cut at 0.5 | 1.0 | 0.8 |
+| the real picture, cut at 0.05 | 1.0 | 0.5 |
+
+### What is refused
+
+So a metric is read on a box's record only when it declares `per_box`, and only per box of that input. Everything
+else is refused, in words, when the metric runs:
+
+```text
+SmallObjectRecall is not read per box: the record 'd@target.0' is box 0 of 'target', and SmallObjectRecall declares
+no `per_box`. Read alone, a box loses what the other boxes of its picture take: one detection over two annotated
+boxes finds both per box and one per picture. Score the pictures' records, before BoxesToRecords. A metric whose row
+for a picture is the sum of its rows for that picture's boxes of one input declares that input as `per_box`.
+```
+
+```text
+ObjectsCovered is read per box of its 'target' input, which it reads from the entry 'target', and the record
+'a@predictions.0' is a box of the entry 'predictions'. Read it on a record per box of 'target' that holds its box
+under that same entry: BoxesToRecords(boxes: target, output: target).
+```
+
+- A box's record is known by recordstream's `box_of(record)`, from its id and its parent's id.
+- The metric must read its `per_box` input from the entry the box's set was under, so `output` is `boxes`. A box
+  left under `box` (the default `output`) and read through `keys` is refused by the second message.
+- A `per_box` that names no input is refused when the class is defined. A slot may not be named `per_box`.
+- A picture, and a record made of another that is no box (a crop), are read as before.
+- Declaring `per_box` is a promise the code cannot check: that the fold over the rows of a record per box gives
+  the fold over the pictures' rows. A fold that divides by the number of rows (a mean per record) breaks it.
+
 ## In a training loop (`matrainer.torch.TorchRecordMetric`, `matrainer[torch]`)
 
 `TorchRecordMetric` is a torchmetrics metric that holds a record metric. It goes wherever a torchmetrics

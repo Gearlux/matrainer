@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **A metric row per box** — a record per box (recordstream's `BoxesToRecords`) is scored like any record: its row is
+  kept by `Derive` under the box's id (`<picture>@target.0`) and read back by `kept_rows`, `fold` and `folded`. A
+  metric says which set of boxes its row adds up over with the class attribute `RecordMetric.per_box`
+  (`"target"`, `"predictions"`); as an op it refuses, in words, a box's record of any other set, and every box's
+  record when it declares none. Measured 2026-11-30: a recall where one detection finds one annotated box gave 0.5
+  per picture and 1.0 per box for two boxes under one detection. See `docs/record-metrics.md` → "A row per box".
 - **A Hub training's saved folders can predict** — `HuggingFaceRunnable` hands its `Trainer` the task's
   processor (the new hook `_processing_class()`, `None` for a task that has none), so every folder the
   `Trainer` saves holds the processor's settings beside the model. A training keeps its model by pinning

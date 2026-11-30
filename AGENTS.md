@@ -342,6 +342,14 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   here, once. Never a refusal inside `RecordMetric` or a setting on `Derive`: a run over annotations that do not
   change keeps its rows as before (user choice 2026-11-28)
   (`tests/test_record_metrics.py::TestATruthReadingMetricInsideAKeepingOp`).
+- A row per box is a row of a box's record (§20): recordstream's `BoxesToRecords` makes the records, a `Derive` keeps
+  the rows by box id (read back under the name the records carry, `made_from`), and `fold` / `kept_rows` / `folded`
+  read them as any rows — never a box loop, an id spelling or a box record of matrainer's own; which box a record is,
+  is asked of recordstream's `box_of`. The op refuses a box's record in words unless the metric declares `per_box`
+  (the input whose boxes its row adds up over) and reads that input from the entry the box's set was under; blank
+  refuses, so a metric that matches boxes with each other is never folded per box unseen (measured 2026-11-30: 0.5
+  per picture, 1.0 per box). The refusal is the op's (`__call__`), not `run()`'s
+  (`tests/test_record_metrics.py::TestARowPerBox`, `::TestAMetricIsReadPerBoxOnlyWhereItAddsUp`).
 - `TorchRecordMetric` is a torchmetrics `Metric` written out in the slot's YAML: `build_metric_collection` and
   `MetricsSpec` do not know record metrics. Its rows are a plain list, not torchmetrics states, so it overrides
   `forward` (torchmetrics' own would drop the kept rows) and refuses an evaluation on several processes; a metric
