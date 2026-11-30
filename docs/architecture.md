@@ -1571,3 +1571,81 @@ wording of `why_not`; a bare record metric accepted by `build_metric_collection`
 evaluation on several processes, as long as a row's numbers stay exact. What you may not do: write what a metric
 reads a second time beside its inputs; average per-record values where a fold is meant; give the rows a store, a
 cache key or a staleness rule of matrainer's own; or let a record metric's module import an ML framework.
+
+---
+
+## 17. A stage's several are records of their own, and its one sample is the package's rule (2026-11-30)
+
+### Context
+
+A stage said what one record gives there (`per:`), and nothing read it. A detector's `output` (`per: detection`) came
+back as one record holding every box. A step after it (recordstream's `BoxesToRecords`) made a record per box, but it
+takes boxes only: the detector's own answer per detection (a mapping of arrays), a vector per query or per window
+could not be made records at all. And an analysis that wants one sample per record (one vector per picture, one
+answer per capture) had to choose the sample itself — the mean, the best, the first — so two analyses of one package
+could read two different samples and compare them as one.
+
+### Decision
+
+- **`ModelStage(per=)` reads a stage at a level.** Blank reads it as its step wrote it; the stage's own `per` gives
+  one record per sample; `record` gives one sample per record. It is one setting of the reading op, not a second op,
+  so the package's loading, the trimmed graph and the space id stay written once. `AnalysisModel.transform(per=)`
+  hands it on.
+- **A sample's record is recordstream's derived record.** `derive` and `box_region` name it
+  `<record id>@<entry>.<place>`, with the record's id as `parent_id` and nothing else of the record. A set of boxes is
+  handed to `BoxesToRecords` itself, so a detection read from a stage is the same record as the one the step after
+  it makes. Any other value gives its rows: an array's, a list's, or for a mapping each value's row.
+- **The rule for one sample is written in the package.** `reduce:` sits beside `per:` under `stages:`, is written by
+  `PackageModel` and reported by `stages()`. `mean` is the mean of the samples. `deciding` is the sample the model's
+  answer was decided on: the one that scores highest, the first of a tie, read from the value's own scores (a
+  `Boxes`' `scores`, a mapping's `scores`). The reader names the level, never the rule.
+- **Refused when the package is written:** a rule that is none, and a rule on a stage of one value per record. **When
+  a stage is read:** one sample of a stage that names no rule, another kind of several than the stage's, a mean of
+  boxes, `deciding` without scores. Each refusal names what to write instead.
+- The op's `EXPANDS` follows `per`, so only a pipeline that asks for a record per sample becomes iterable-only. Its
+  `__call__` is typed `Any` (a record, `None`, or a list of records): a union would have made every existing
+  caller's `out["entry"]` a type error.
+
+Rejected: a `reduce=` setting on the reader, which makes the choice the reader's — the thing the design forbids; an
+op of its own per level, which repeats the loading and the stage's checks; a mean of boxes, which is no box of the
+picture.
+
+### Consequences
+
+Measured on 2026-11-30 on a COCO-trained torchvision Faster R-CNN (`fasterrcnn_resnet50_fpn_v2`) written as a
+package, its score cut at 0.5, on one street picture of 810 × 1080 pixels with a bus and four people. The output held
+6 boxes, and `per: detection` gave 6 records, `$DATA_ROOT#pictures/bus.jpg@predictions.0` to `…@predictions.5`, each
+holding `predictions`, `record_id` and `parent_id` only, and equal to what `BoxesToRecords` made of the same output.
+The detector's own answer (`model_output`, before the cut) gave 29 records, `…@raw.0` to `…@raw.28`. `deciding` gave
+the same person, at 0.99916, on `output` and on `model_output`; the bus scored 0.99915. The `mean` of the 29 rows of
+the answer was a box no detection has, a score of 0.309 and a "label" of 19.86: on a detector's answer the rule gives
+numbers without a meaning. It suits samples that are vectors.
+
+Windows and queries were not measured on a real model: no package gives them. The tests read them from a stand-in
+model. `deciding` reads the scores from the stage's own value, so a stage of vectors without scores (an embedding per
+window) cannot declare it, although its window's answer is in another stage; which rule a windowing model declares is
+still open.
+
+The op's settings are written whole when it is named, so every `ModelStage` now writes `per: ''`: a `Derive` around
+one names its rows anew (measured: `909eb38df5959eca` before, `ab7cf2541fa29948` after, for one op of the same
+settings). Rows kept that way are computed once more, never read wrong.
+
+### Example
+
+```yaml
+# PackageModel's stages: the rule is the package's
+stages:
+  output: {frame: record, reduce: deciding}
+```
+
+```python
+ModelStage(path="runs/a/package", to="output", per="detection")(record)   # 6 records, '…#pictures/bus.jpg@predictions.0', …
+ModelStage(path="runs/a/package", to="output", per="record")(record)      # the picture's record, its highest-scoring box
+```
+
+### What you may change
+
+A third rule, added to `StageReduce` with its definition; `deciding` by the scores of another stage of the same
+`per`, once a package has a vector per window beside the window's answer. What you may not do: let the reader name the
+rule; name a sample's record other than through `derive` and `box_region`; make a set of boxes records other than
+through `BoxesToRecords`.

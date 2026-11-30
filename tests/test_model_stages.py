@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from recordstream.items import Label
 from recordstream.ops.predict import PredictKind
+from recordstream.record_id import MADE_FROM, MadeFrom, box_region, derived_id
 
 from matrainer.model_package import PackageModel, read_package
 from matrainer.model_stages import AnalysisModel, ModelStage, Stage, package_stages, stage_space_id
@@ -749,3 +750,330 @@ class TestPoolBoxesGivesEachBoxAVector:
             PoolBoxes(stride=16)({"feature_map": self._map()})
         with pytest.raises(ValueError, match="not a .C, H, W. feature map"):
             PoolBoxes(stride=16)({"feature_map": np.zeros(4), "target": np.zeros((0, 4))})
+
+
+_PICTURE = "file:///data/pictures#a/1.png"
+
+
+class _Found:
+    """A detector that finds up to three boxes — as many as the picture's first value says — the second scoring
+    highest."""
+
+    def __call__(self, batch: Any) -> Any:
+        boxes = np.array([[0.0, 0.0, 2.0, 2.0], [1.0, 1.0, 3.0, 3.0], [0.0, 2.0, 4.0, 4.0]])
+        scores, labels = np.array([0.25, 0.75, 0.5]), np.array([1, 2, 1])
+        counts = [int(np.asarray(picture).flat[0]) for picture in batch]
+        return [{"boxes": boxes[:count], "scores": scores[:count], "labels": labels[:count]} for count in counts]
+
+
+_DETECTOR_GRAPH = """\
+flow:
+  prepare:
+    op: !class:recordstream.ops.structure.CopyField {src: image, dst: model_input}
+  network:
+    op: !class:recordstream.ops.predict.ModelPredict
+      model: !class:tests.test_model_stages._Found {}
+      kind: detection
+      key: model_input
+      output: predictions
+      raw: answer
+    from: prepare
+outputs: network
+"""
+
+
+class _Windows:
+    """A model that cuts a record's signal into windows of two values: a vector per window, and an answer per
+    window that scores it by its largest value."""
+
+    def __call__(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        latent = np.asarray(record["signal"], dtype=float).reshape(-1, 2)
+        answer = {"probs": latent / 10.0, "scores": latent.max(axis=1)}
+        return {**record, "window_latent": latent, "window_answer": answer}
+
+
+_WINDOW_GRAPH = """\
+flow:
+  windows:
+    op: !class:tests.test_model_stages._Windows {}
+  vote:
+    op: !class:recordstream.ops.structure.PutField {key: predictions, value: 1}
+    from: windows
+outputs: vote
+"""
+
+_WINDOW_STAGES: Dict[str, Dict[str, Any]] = {
+    "latent": {"step": "windows", "entry": "window_latent", "type": "Embedding", "per": "window", "reduce": "mean"},
+    "model_output": {"step": "windows", "entry": "window_answer", "per": "window", "reduce": "deciding"},
+    "output": {"step": "vote", "entry": "predictions", "type": "Label"},
+}
+
+
+def _written(source: Path, out: Path, graph: str, stages: Any = None) -> str:
+    return PackageModel(graph=str(_write(source, graph)), output_dir=str(out), stages=stages).run()
+
+
+def _picture(found: int = 3) -> Dict[str, Any]:
+    return {"record_id": _PICTURE, "image": np.full((4, 4, 3), float(found), dtype=np.float32)}
+
+
+def _signal(*values: float) -> Dict[str, Any]:
+    return {"record_id": "captures#7", "signal": list(values)}
+
+
+class TestAStageNamesItsReduceRule:
+    def test_the_package_file_and_the_stages_carry_it(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES)
+        block = read_package(path)["stages"]
+        assert block["latent"] == {
+            "step": "windows",
+            "entry": "window_latent",
+            "type": "Embedding",
+            "per": "window",
+            "reduce": "mean",
+        }
+        assert "reduce" not in block["output"]  # a stage that names none is written as it always was
+        stages = AnalysisModel(path).stages()
+        assert (stages["latent"].per, stages["latent"].reduce) == ("window", "mean")
+        assert stages["model_output"].reduce == "deciding" and stages["model_output"].more == {}
+        assert stages["output"].reduce == ""
+
+    def test_it_is_laid_over_what_the_graph_gives(self, source: Path, tmp_path: Path) -> None:
+        stages = {"model_output": {"reduce": "deciding"}}
+        found = package_stages(_written(source, tmp_path / "pkg", _DETECTOR_GRAPH, stages))
+        assert found["model_output"] == Stage(
+            "model_output", "network", "answer", type="Boxes", per="detection", reduce="deciding"
+        )
+        assert found["output"] == Stage("output", "network", "predictions", type="Boxes", per="detection")
+
+    def test_a_rule_on_a_stage_that_gives_one_value_per_record_is_refused(self, source: Path, tmp_path: Path) -> None:
+        stages = {**_WINDOW_STAGES, "output": {"step": "vote", "entry": "predictions", "reduce": "mean"}}
+        with pytest.raises(ValueError) as refusal:
+            _written(source, tmp_path / "pkg", _WINDOW_GRAPH, stages)
+        assert str(refusal.value) == (
+            "PackageModel: stage 'output' declares `reduce: mean` and gives one value per record (`per: record`), "
+            "so there is nothing to reduce — leave `reduce` out, or say what the stage gives several of "
+            "(`per: window`, `per: detection`)"
+        )
+        assert not (tmp_path / "pkg").exists()
+
+    def test_an_unknown_rule_is_refused_naming_the_rules(self, source: Path, tmp_path: Path) -> None:
+        stages = {**_WINDOW_STAGES, "latent": {**_WINDOW_STAGES["latent"], "reduce": "median"}}
+        with pytest.raises(ValueError) as refusal:
+            _written(source, tmp_path / "pkg", _WINDOW_GRAPH, stages)
+        assert str(refusal.value) == (
+            "PackageModel: stage 'latent' declares `reduce: median`, which is no rule — write `reduce: mean` "
+            "(the mean of the stage's samples) or `reduce: deciding` (the sample that scores highest)"
+        )
+        assert not (tmp_path / "pkg").exists()
+
+
+class TestTheManyOfAStageAreRecords:
+    def test_a_stage_of_boxes_gives_the_records_boxes_to_records_makes(self, source: Path, tmp_path: Path) -> None:
+        from recordstream.ops.structure import BoxesToRecords
+
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH)
+        whole = ModelStage(path=path, to="output")(_picture())
+        assert whole is not None and len(whole["predictions"].boxes) == 3  # as its step wrote it: one record
+        made = ModelStage(path=path, to="output", per="detection")(_picture())
+        assert isinstance(made, list) and len(made) == 3
+        assert made == BoxesToRecords(boxes="predictions", output="predictions")(whole)
+        assert [one["record_id"] for one in made] == [
+            derived_id(_PICTURE, box_region("predictions", place)) for place in range(3)
+        ]
+        assert made[1]["record_id"] == "file:///data/pictures#a/1.png@predictions.1"
+        assert all(one["parent_id"] == _PICTURE for one in made)
+        assert sorted(made[1]) == ["parent_id", "predictions", "record_id"]  # nothing else of the picture
+        assert made[1]["predictions"].boxes == [[1.0, 1.0, 3.0, 3.0]] and made[1]["predictions"].scores == [0.75]
+
+    def test_a_models_own_answer_gives_a_record_per_row(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH)
+        made = ModelStage(path=path, to="model_output", per="detection")(_picture())
+        assert isinstance(made, list)
+        assert [one["record_id"] for one in made] == [
+            derived_id(_PICTURE, box_region("answer", place)) for place in range(3)
+        ]
+        second = made[1]["answer"]
+        assert sorted(second) == ["boxes", "labels", "scores"]
+        assert second["boxes"].tolist() == [1.0, 1.0, 3.0, 3.0] and second["scores"] == 0.75 and second["labels"] == 2
+
+    def test_another_kind_of_many_is_read_the_same_way(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES)
+        made = ModelStage(path=path, to="latent", per="window", output="vector")(_signal(1, 2, 9, 4, 5, 6))
+        assert isinstance(made, list)
+        assert [one["record_id"] for one in made] == [
+            "captures#7@window_latent.0",
+            "captures#7@window_latent.1",
+            "captures#7@window_latent.2",
+        ]
+        assert [one["window_latent"].tolist() for one in made] == [[1.0, 2.0], [9.0, 4.0], [5.0, 6.0]]
+        assert sorted(made[0]) == ["parent_id", "record_id", "vector", "window_latent"]
+        assert made[2]["vector"] is made[2]["window_latent"] and made[2]["parent_id"] == "captures#7"
+
+    def test_the_steps_after_it_run_once_per_sample(self, source: Path, tmp_path: Path) -> None:
+        from recordstream.core.stream import Stream
+        from recordstream.ops.structure import PutField
+
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES)
+        other = {"record_id": "captures#8", "signal": [7.0, 8.0]}
+        ops = [ModelStage(path=path, to="latent", per="window"), PutField(key="seen", value=1)]
+        stream = Stream(source=[_signal(1, 2, 9, 4), other], ops=ops)
+        records = list(stream)
+        assert [record["record_id"] for record in records] == [
+            "captures#7@window_latent.0",
+            "captures#7@window_latent.1",
+            "captures#8@window_latent.0",
+        ]
+        assert all(record["seen"].value == 1 for record in records)
+        with pytest.raises(TypeError, match="expanding op 'ModelStage'"):
+            len(stream)
+        # Read as its step wrote it, or one sample per record, it makes one record of one: such a stream has a length.
+        for per in ("", "record"):
+            assert (
+                len(Stream(source=[_signal(1, 2, 9, 4), other], ops=[ModelStage(path=path, to="latent", per=per)])) == 2
+            )
+
+    def test_a_record_carries_what_its_parents_kept_values_were_made_from(self, source: Path, tmp_path: Path) -> None:
+        kept = MadeFrom("a1b2")
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES)
+        made = ModelStage(path=path, to="latent", per="window")({**_signal(1, 2, 9, 4), MADE_FROM: kept})
+        assert isinstance(made, list) and [one[MADE_FROM] for one in made] == [kept, kept]
+
+    def test_a_record_without_samples_gives_no_record(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH)
+        assert ModelStage(path=path, to="output", per="detection")(_picture(found=0)) == []
+        assert ModelStage(path=path, to="model_output", per="detection")(_picture(found=0)) == []
+
+    def test_what_cannot_be_read_as_records_is_refused(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH)
+        with pytest.raises(KeyError, match="carries no 'record_id' entry"):
+            ModelStage(path=path, to="output", per="detection")({"image": _picture()["image"]})
+        with pytest.raises(ValueError) as wrong:
+            ModelStage(path=path, to="output", per="window")(_picture())
+        assert str(wrong.value) == (
+            f"ModelStage: stage 'output' of {path} gives one sample per detection, not per window — read it with "
+            "`per: detection` (a record per detection), `per: record` (one sample per record, by the stage's "
+            "`reduce:` rule), or leave `per` out (the stage as its step wrote it)"
+        )
+        with pytest.raises(ValueError) as single:
+            ModelStage(path=path, to="model_input", per="detection")(_picture())
+        assert str(single.value) == (
+            f"ModelStage: stage 'model_input' of {path} gives one sample per record, not per detection — leave "
+            "`per` out, or write `per: record`"
+        )
+
+    def test_a_stage_whose_value_has_no_rows_is_refused(self, source: Path, tmp_path: Path) -> None:
+        stages = {**_WINDOW_STAGES, "output": {"step": "vote", "entry": "predictions", "per": "window"}}
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, stages)
+        with pytest.raises(ValueError) as rowless:
+            ModelStage(path=path, to="output", per="window")(_signal(1, 2))
+        assert str(rowless.value) == (
+            f"ModelStage: stage 'output' of {path} is declared `per: window`, and its entry 'predictions' holds a "
+            "Label, which has no rows — one row per window is read from a Boxes, an array, a list, or a mapping "
+            "of arrays. A stage that gives one value declares `per: record`"
+        )
+
+        uneven = {**_WINDOW_STAGES, "model_output": {"step": "windows", "entry": "uneven", "per": "window"}}
+        path = _written(source, tmp_path / "uneven", _WINDOW_GRAPH, uneven)
+        record = {**_signal(1, 2, 9, 4), "uneven": {"probs": np.zeros((2, 2)), "sizes": np.zeros(3)}}
+        with pytest.raises(ValueError) as mixed:
+            ModelStage(path=path, to="model_output", per="window")(record)
+        assert str(mixed.value) == (
+            f"ModelStage: stage 'model_output' of {path} is declared `per: window`, and its entry 'uneven' is a "
+            "mapping whose values hold {'probs': 2, 'sizes': 3} row(s) — every value of a mapping holds one row "
+            "per window"
+        )
+
+    def test_an_analysis_model_gives_the_samples_the_records_hold(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH)
+        made = ModelStage(path=path, to="output", per="detection")(_picture())
+        assert isinstance(made, list)
+        other = {**_picture(found=1), "record_id": "file:///data/pictures#a/2.png"}
+        samples = AnalysisModel(path).transform([_picture(), other], to="output", per="detection")
+        assert [len(found) for found in samples] == [3, 1]  # a list of samples per record, in the records' order
+        assert samples[0] == [one["predictions"] for one in made]
+
+
+class TestOneSamplePerRecordByTheStagesRule:
+    def test_the_mean_of_a_records_samples(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES)
+        record = _signal(1, 2, 9, 4, 5, 6)
+        out = ModelStage(path=path, to="latent", per="record", output="vector")(record)
+        assert isinstance(out, dict) and out["window_latent"].tolist() == [5.0, 4.0]
+        assert out["vector"] is out["window_latent"]
+        # It is the record itself, with ONE sample where its several were: its own id, no parent.
+        assert out["record_id"] == "captures#7" and "parent_id" not in out and out["signal"] == record["signal"]
+        whole = ModelStage(path=path, to="latent")(record)
+        assert whole is not None and whole["window_latent"].shape == (3, 2)  # as its step wrote it
+
+    def test_the_deciding_sample_is_the_one_that_scores_highest(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES)
+        out = ModelStage(path=path, to="model_output", per="record")(_signal(1, 2, 9, 4, 5, 6))
+        assert isinstance(out, dict)
+        assert out["window_answer"]["scores"] == 9.0 and out["window_answer"]["probs"].tolist() == [0.9, 0.4]
+        tied = ModelStage(path=path, to="model_output", per="record")(_signal(1, 7, 7, 4))
+        assert isinstance(tied, dict) and tied["window_answer"]["probs"].tolist() == [0.1, 0.7]  # a tie: the first
+
+    def test_the_deciding_box_of_a_detector_is_its_highest_scoring_one(self, source: Path, tmp_path: Path) -> None:
+        stages = {"output": {"reduce": "deciding"}, "model_output": {"reduce": "mean"}}
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH, stages)
+        model = AnalysisModel(path)
+        decided = model.transform(_picture(), to="output", per="record")
+        assert decided.boxes == [[1.0, 1.0, 3.0, 3.0]] and decided.scores == [0.75] and decided.labels == [2]
+        assert decided.canvas == (4, 4)
+        assert decided == model.transform(_picture(), to="output", per="detection")[1]  # one of the stage's samples
+        # The rule is the package's: the op and the notebook's model give the same sample, and neither names it.
+        again = ModelStage(path=path, to="output", per="record")(_picture())
+        assert isinstance(again, dict) and again["predictions"] == decided
+
+        averaged = model.transform(_picture(), to="model_output", per="record")
+        assert averaged["scores"] == pytest.approx(0.5) and averaged["labels"] == pytest.approx(4 / 3)
+        assert averaged["boxes"].tolist() == pytest.approx([1 / 3, 1.0, 3.0, 3.0])
+
+    def test_a_stage_read_at_each_level_from_python(self, source: Path, tmp_path: Path) -> None:
+        model = AnalysisModel(_written(source, tmp_path / "pkg", _WINDOW_GRAPH, _WINDOW_STAGES))
+        record = _signal(1, 2, 9, 4, 5, 6)
+        assert model.transform(record, to="latent").shape == (3, 2)
+        assert model.transform(record, to="latent", per="record").tolist() == [5.0, 4.0]
+        samples = model.transform(record, to="latent", per="window")
+        assert [sample.tolist() for sample in samples] == [[1.0, 2.0], [9.0, 4.0], [5.0, 6.0]]
+        several = model.transform([record, _signal(3, 5)], to="latent", per="record")
+        assert [vector.tolist() for vector in several] == [[5.0, 4.0], [3.0, 5.0]]
+        assert model.transform(record, to="output", per="record").value == 1  # one value per record: as written
+
+    def test_a_record_without_samples_has_none(self, source: Path, tmp_path: Path) -> None:
+        stages = {"output": {"reduce": "deciding"}, "model_output": {"reduce": "mean"}}
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH, stages)
+        for stage in ("output", "model_output"):
+            assert ModelStage(path=path, to=stage, per="record")(_picture(found=0)) is None
+        assert AnalysisModel(path).transform([_picture(found=0), _picture()], to="output", per="record")[0] is None
+
+    def test_a_stage_of_several_that_names_no_rule_is_refused(self, source: Path, tmp_path: Path) -> None:
+        path = _written(source, tmp_path / "pkg", _DETECTOR_GRAPH)
+        with pytest.raises(ValueError) as refusal:
+            ModelStage(path=path, to="output", per="record")(_picture())
+        assert str(refusal.value) == (
+            f"ModelStage: stage 'output' of {path} gives one sample per detection and names no rule that makes "
+            "one of them — declare `reduce: mean` or `reduce: deciding` for the stage where the package is written "
+            "(PackageModel's `stages:`), or read it with `per: detection` (a record per detection)"
+        )
+
+    def test_a_rule_the_stages_value_cannot_follow_is_refused(self, source: Path, tmp_path: Path) -> None:
+        boxes = _written(source, tmp_path / "boxes", _DETECTOR_GRAPH, {"output": {"reduce": "mean"}})
+        with pytest.raises(ValueError) as mean:
+            ModelStage(path=boxes, to="output", per="record")(_picture())
+        assert str(mean.value) == (
+            f"ModelStage: stage 'output' of {boxes} declares `reduce: mean`, and its entry 'predictions' holds a "
+            "Boxes — the mean of several boxes is no box of the picture. Declare `reduce: deciding` (the box that "
+            "scores highest)"
+        )
+        rows = {**_WINDOW_STAGES, "latent": {**_WINDOW_STAGES["latent"], "reduce": "deciding"}}
+        plain = _written(source, tmp_path / "rows", _WINDOW_GRAPH, rows)
+        with pytest.raises(ValueError) as deciding:
+            ModelStage(path=plain, to="latent", per="record")(_signal(1, 2, 9, 4))
+        assert str(deciding.value) == (
+            f"ModelStage: stage 'latent' of {plain} declares `reduce: deciding`, and its entry 'window_latent' (a "
+            "ndarray) carries no scores to decide by — the deciding sample is the one that scores highest, read "
+            "from a Boxes' `scores` or from the `scores` of a mapping of arrays. Declare `reduce: mean` for a stage "
+            "of plain rows"
+        )

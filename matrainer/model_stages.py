@@ -10,7 +10,10 @@ graph up to that step — the same steps inference runs, so an analysis looks at
   written by :class:`~matrainer.model_package.PackageModel`);
 * :func:`standard_stages` and :func:`complete_stages` — the three standard stages read off the graph's predict
   step, so a config writes only what the graph cannot say;
-* :class:`ModelStage` — the op that takes a record to a stage, one step in any graph or stream;
+* :class:`ModelStage` — the op that takes a record to a stage, one step in any graph or stream. A stage that
+  gives several samples for one record (``per: detection``, ``per: window``) is also read at another level
+  (``per=``): as one RECORD per sample, each derived from the record it was read from, or as ONE sample per
+  record, by the rule the stage itself names (``reduce: mean``, ``reduce: deciding``);
 * :func:`stage_space_id` — a name for the *space* a stage's data is in: equal for two packages exactly when the
   steps up to the stage, their settings and their weights are equal, so their data may be compared;
 * :class:`AnalysisModel` — the same, for a notebook;
@@ -38,6 +41,8 @@ from recordstream.flow import FlowStep, parse_flow
 from recordstream.flow.subgraph import Subgraph
 from recordstream.frames import RECORD_FRAME, frames_of, map_boxes
 from recordstream.items import Boxes, Record
+from recordstream.ops.structure import BoxesToRecords, box_rows
+from recordstream.record_id import box_region, derive
 
 from matrainer.model_package import load_package_graph, package_request, read_package
 
@@ -52,7 +57,10 @@ STANDARD_STAGES: Tuple[str, ...] = ("model_input", "latent", "feature_map", "mod
 #: so the same model on another device is the same space.
 SPACE_NEUTRAL_SETTINGS: Tuple[str, ...] = ("device", "batch_size", "num_workers", "workers")
 
-_STAGE_FIELDS = ("step", "entry", "type", "frame", "per")
+#: The rules a stage may name (``reduce:``) to make ONE sample of the several a record gives there.
+StageReduce = Literal["mean", "deciding"]
+
+_STAGE_FIELDS = ("step", "entry", "type", "frame", "per", "reduce")
 
 __all__ = [
     "OUTPUT_STAGE",
@@ -82,6 +90,8 @@ class Stage:
         frame: The coordinate frame the data is in (``record``, ``model``); blank when it has none.
         per: What one record gives at the stage: ``record`` (one value), or what there are several of
             (``window``, ``query``, ``detection``).
+        reduce: For a stage that gives several: the rule that makes ONE sample of them for a reader that wants
+            one per record (:data:`StageReduce`: ``mean``, ``deciding``). Blank when the stage names none.
         more: Whatever else the package wrote for the stage (a feature map's ``stride``).
     """
 
@@ -91,6 +101,7 @@ class Stage:
     type: str = ""
     frame: str = ""
     per: str = "record"
+    reduce: str = ""
     more: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -100,6 +111,8 @@ class Stage:
             if getattr(self, name):
                 written[name] = getattr(self, name)
         written["per"] = self.per
+        if self.reduce:
+            written["reduce"] = self.reduce
         written.update(self.more)
         return written
 
@@ -108,13 +121,13 @@ def check_stages(stages: Optional[Mapping[str, Any]], steps: Sequence[str], *, o
     """``stages`` as written in a config or a package file, checked against the graph's ``steps``.
 
     Args:
-        stages: Stage name -> ``{step, entry, type, frame, per, ...}``. ``None`` or empty = no stages.
+        stages: Stage name -> ``{step, entry, type, frame, per, reduce, ...}``. ``None`` or empty = no stages.
         steps: The names of the graph's top-level steps.
         owner: Who asks, as a refusal names it.
 
     Raises:
-        ValueError: a stage that is no mapping, names no step of the graph, names no entry, or stages
-            without :data:`OUTPUT_STAGE`.
+        ValueError: a stage that is no mapping, names no step of the graph, names no entry, names a ``reduce``
+            that is no rule or has nothing to reduce (``per: record``), or stages without :data:`OUTPUT_STAGE`.
     """
     found: Dict[str, Stage] = {}
     if not stages:
@@ -130,13 +143,26 @@ def check_stages(stages: Optional[Mapping[str, Any]], steps: Sequence[str], *, o
             )
         if not entry:
             raise ValueError(f"{owner}: stage {name!r} names no `entry` — the record entry its data is under")
+        per, reduce = str(written.get("per") or "record"), str(written.get("reduce") or "")
+        if reduce and reduce not in get_args(StageReduce):
+            raise ValueError(
+                f"{owner}: stage {name!r} declares `reduce: {reduce}`, which is no rule — write `reduce: mean` "
+                "(the mean of the stage's samples) or `reduce: deciding` (the sample that scores highest)"
+            )
+        if reduce and per == "record":
+            raise ValueError(
+                f"{owner}: stage {name!r} declares `reduce: {reduce}` and gives one value per record (`per: "
+                "record`), so there is nothing to reduce — leave `reduce` out, or say what the stage gives several "
+                "of (`per: window`, `per: detection`)"
+            )
         found[str(name)] = Stage(
             name=str(name),
             step=step,
             entry=entry,
             type=str(written.get("type") or ""),
             frame=str(written.get("frame") or ""),
-            per=str(written.get("per") or "record"),
+            per=per,
+            reduce=reduce,
             more={key: value for key, value in written.items() if key not in _STAGE_FIELDS},
         )
     if OUTPUT_STAGE not in found:
@@ -380,6 +406,93 @@ def _up_to(flow: Mapping[str, Any], step: str) -> Subgraph:
     return Subgraph(steps={name: value for name, value in flow.items() if name in needed}, result=step)
 
 
+def _row_count(value: Any) -> Optional[int]:
+    """How many rows ``value`` holds — its length — or ``None`` for a value that has none (a number, a text, a
+    label)."""
+    if isinstance(value, (str, bytes)):
+        return None
+    try:
+        return len(value)
+    except TypeError:
+        return None
+
+
+def _samples(value: Any, stage: Stage, path: str) -> List[Any]:
+    """The samples one record gives at a stage of several, one per row of the stage's value.
+
+    A ``Boxes`` gives each box as a one-row ``Boxes`` (recordstream's ``box_rows``, what a box's record holds
+    there); an array or a list gives its rows; a mapping of arrays — a model's own answer — gives a mapping of
+    each array's row, so every value of it must hold one row per sample.
+    """
+    said = f"ModelStage: stage {stage.name!r} of {path} is declared `per: {stage.per}`, and its entry {stage.entry!r}"
+    if isinstance(value, Boxes):
+        return list(box_rows(value))
+    if isinstance(value, Mapping):
+        counts = {str(name): _row_count(one) for name, one in value.items()}
+        count = next(iter(counts.values()), None)
+        if count is None or any(held != count for held in counts.values()):
+            raise ValueError(
+                f"{said} is a mapping whose values hold {counts} row(s) — every value of a mapping holds one row "
+                f"per {stage.per}"
+            )
+        return [{name: one[place] for name, one in value.items()} for place in range(count)]
+    count = _row_count(value)
+    if count is None:
+        raise ValueError(
+            f"{said} holds a {type(value).__name__}, which has no rows — one row per {stage.per} is read from a "
+            "Boxes, an array, a list, or a mapping of arrays. A stage that gives one value declares `per: record`"
+        )
+    return [value[place] for place in range(count)]
+
+
+def _sample_records(result: Record, stage: Stage, path: str) -> List[Record]:
+    """A record per sample of the stage, each derived from ``result`` (recordstream's ``derive``): the sample under
+    the stage's entry, the id ``<record id>@<entry>.<place>`` (``box_region``) and ``result``'s id as ``parent_id``.
+
+    A set of boxes is made records by recordstream's ``BoxesToRecords``, the one step that makes a record per box.
+    """
+    value = result[stage.entry]
+    if isinstance(value, Boxes):
+        made: List[Record] = BoxesToRecords(boxes=stage.entry, output=stage.entry)(result)
+        return made
+    rows = _samples(value, stage, path)
+    return [derive(result, box_region(stage.entry, place), {stage.entry: row}) for place, row in enumerate(rows)]
+
+
+def _reduced(value: Any, stage: Stage, path: str) -> Any:
+    """The ONE sample the stage's rule (``reduce:``) makes of the several a record gives; ``None`` when it gives none.
+
+    * ``mean`` — the mean of the samples: of an array's rows, or of each array of a mapping. Boxes have no mean.
+    * ``deciding`` — the sample the model's answer was decided on: the one that scores highest, the first of
+      several that tie (a detector's best detection, a voting classifier's winning window). The scores are the
+      value's own: a ``Boxes``' ``scores``, or the ``scores`` of a mapping of arrays. A value without scores is
+      refused.
+    """
+    samples = _samples(value, stage, path)
+    if not samples:
+        return None
+    said = (
+        f"ModelStage: stage {stage.name!r} of {path} declares `reduce: {stage.reduce}`, and its entry {stage.entry!r}"
+    )
+    if stage.reduce == "mean":
+        if isinstance(value, Boxes):
+            raise ValueError(
+                f"{said} holds a Boxes — the mean of several boxes is no box of the picture. Declare `reduce: "
+                "deciding` (the box that scores highest)"
+            )
+        if isinstance(value, Mapping):
+            return {name: _as_array(one).mean(axis=0) for name, one in value.items()}
+        return _as_array(value).mean(axis=0)
+    scores = value.scores if isinstance(value, Boxes) else value.get("scores") if isinstance(value, Mapping) else None
+    if scores is None:
+        raise ValueError(
+            f"{said} (a {type(value).__name__}) carries no scores to decide by — the deciding sample is the one "
+            "that scores highest, read from a Boxes' `scores` or from the `scores` of a mapping of arrays. Declare "
+            "`reduce: mean` for a stage of plain rows"
+        )
+    return samples[int(np.argmax(_as_array(scores).reshape(-1)))]
+
+
 @configurable(category="op", group="model")
 class ModelStage:
     """Take a record to a stage of a model package: the package's graph, run up to the stage's step.
@@ -389,11 +502,27 @@ class ModelStage:
     comes from and the steps a value is bound from — so a stage before the network neither reads the weights
     nor runs the model. The package is read on first use and again when a setting changes.
 
+    A stage that gives several samples for one record (its ``per``: a detector's detections, a windowing model's
+    windows) is read at one of three levels (``per``):
+
+    * as its step wrote it (blank) — one record, the several in one entry;
+    * one RECORD per sample (the stage's own ``per``) — each derived from the record it was read from
+      (recordstream's ``derive``; for a set of boxes, its ``BoxesToRecords``): it holds the sample under the stage's
+      entry, the id ``<record id>@<entry>.<place>`` and that record's id as ``parent_id``, and nothing else of it.
+      The op then makes several records of one, so the steps after it run once per sample and the record must
+      carry its id;
+    * ONE sample per record (``record``) — by the rule the STAGE names (``reduce: mean``, ``reduce: deciding``),
+      never one the reader picks, so every reader gets the same sample. The record keeps its id and its other
+      entries; a record that gives no sample is dropped.
+
     Args:
         path: The package folder (``$VAR`` and ``~`` expanded).
         to: The stage to stop at (``model_input``, ``latent``, ``output``, or one of the package's own).
         overrides: Dotted keys into the package's graph and their values, as ``ModelPackage`` takes them.
         output: The entry the stage's data is ALSO written under; blank keeps the package's own entry only.
+        per: The level the stage is read at: blank (default) = as its step wrote it; ``record`` = one sample per
+            record, by the stage's ``reduce`` rule where it gives several; the stage's own ``per`` (``detection``,
+            ``window``) = one record per sample. Anything the stage does not give is refused, naming what it gives.
 
     Example::
 
@@ -404,12 +533,18 @@ class ModelStage:
     """
 
     def __init__(
-        self, path: str = "", to: str = OUTPUT_STAGE, overrides: Optional[Dict[str, Any]] = None, output: str = ""
+        self,
+        path: str = "",
+        to: str = OUTPUT_STAGE,
+        overrides: Optional[Dict[str, Any]] = None,
+        output: str = "",
+        per: str = "",
     ) -> None:
         self.path = path
         self.to = to
         self.overrides: Dict[str, Any] = dict(overrides) if overrides else {}
         self.output = output
+        self.per = per
         self._inner: Optional[Subgraph] = None
         self._stage: Optional[Stage] = None
         self._loaded_with: Optional[Tuple[str, str, Dict[str, Any]]] = None
@@ -444,9 +579,39 @@ class ModelStage:
         """The space the stage's data is in (:func:`stage_space_id`)."""
         return stage_space_id(self.path, self.to, self.overrides)
 
-    def __call__(self, record: Record) -> Optional[Record]:
-        """The package's record at the stage's step; ``None`` = a step before it dropped the record."""
+    @property
+    def EXPANDS(self) -> bool:
+        """Whether this op makes several records of one (recordstream's one-to-many ops): it does exactly when it
+        is asked for a stage's several, one record per sample."""
+        return self.per not in ("", "record")
+
+    def _refuse_what_the_stage_does_not_give(self, stage: Stage) -> None:
+        """``per`` asks for a level the stage has not: another kind of several than its own, or one sample of its
+        several when it names no rule that makes one."""
+        if self.per in ("", stage.per):
+            return
+        said = f"ModelStage: stage {self.to!r} of {self.path} gives one sample per {stage.per}"
+        if stage.per == "record":
+            raise ValueError(f"{said}, not per {self.per} — leave `per` out, or write `per: record`")
+        if self.per != "record":
+            raise ValueError(
+                f"{said}, not per {self.per} — read it with `per: {stage.per}` (a record per {stage.per}), `per: "
+                "record` (one sample per record, by the stage's `reduce:` rule), or leave `per` out (the stage as "
+                "its step wrote it)"
+            )
+        if not stage.reduce:
+            raise ValueError(
+                f"{said} and names no rule that makes one of them — declare `reduce: mean` or `reduce: deciding` "
+                "for the stage where the package is written (PackageModel's `stages:`), or read it with `per: "
+                f"{stage.per}` (a record per {stage.per})"
+            )
+
+    def __call__(self, record: Record) -> Any:  # a record or None; a list of records when `per` asks for several
+        """The package's record at the stage's step; ``None`` = a step before it dropped the record, or the record
+        gives no sample where one per record was asked. Asked for a stage's several (``per``), the list of their
+        records instead — empty for a record that gives none."""
         inner, stage = self._ready()
+        self._refuse_what_the_stage_does_not_give(stage)
         result = inner(record)
         if result is None:
             return None
@@ -455,6 +620,16 @@ class ModelStage:
                 f"ModelStage: stage {self.to!r} of {self.path} says its data is under {stage.entry!r}, and step "
                 f"{stage.step!r} wrote no such entry (it holds: {sorted(result)})"
             )
+        names = [stage.entry] + ([self.output] if self.output and self.output != stage.entry else [])
+        if stage.per != "record" and self.per == stage.per:
+            made = _sample_records(result, stage, self.path)
+            return [{**one, **dict.fromkeys(names, one[stage.entry])} for one in made]
+        if stage.per != "record" and self.per == "record":
+            sample = _reduced(result[stage.entry], stage, self.path)
+            if sample is None:
+                logger.debug(f"ModelStage: a record gives no {stage.per} at stage {self.to!r}, so it has no sample")
+                return None
+            return {**result, **dict.fromkeys(names, sample)}
         if self.output and self.output != stage.entry:
             result = {**result, self.output: result[stage.entry]}
         return result
@@ -486,7 +661,7 @@ class AnalysisModel:
     def __init__(self, path: str, overrides: Optional[Dict[str, Any]] = None) -> None:
         self.path = path
         self.overrides: Dict[str, Any] = dict(overrides) if overrides else {}
-        self._ops: Dict[str, ModelStage] = {}
+        self._ops: Dict[Tuple[str, str], ModelStage] = {}  # by the stage and the level it is read at
         self._settled: Optional[Dict[str, Any]] = None
         self._built: Optional[Mapping[str, Any]] = None
 
@@ -510,25 +685,31 @@ class AnalysisModel:
         """The space the data of stage ``to`` is in."""
         return stage_space_id(self.path, to, self.overrides)
 
-    def _op(self, to: str) -> ModelStage:
-        if to not in self._ops:
-            op = ModelStage(path=self.path, to=to, overrides=self.overrides)
+    def _op(self, to: str, per: str = "") -> ModelStage:
+        if (to, per) not in self._ops:
+            op = ModelStage(path=self.path, to=to, overrides=self.overrides, per=per)
             op._shared = self._flow()
-            self._ops[to] = op
-        return self._ops[to]
+            self._ops[to, per] = op
+        return self._ops[to, per]
 
-    def transform(self, records: Union[Record, Sequence[Record]], to: str = OUTPUT_STAGE) -> Any:
+    def transform(self, records: Union[Record, Sequence[Record]], to: str = OUTPUT_STAGE, per: str = "") -> Any:
         """The data of stage ``to`` for one record, or for each of several (a dropped record gives ``None``).
 
         Args:
             records: One record, or a sequence of records.
             to: The stage to read.
+            per: The level it is read at, as :class:`ModelStage` takes it: blank = the stage's data as its step
+                wrote it; ``record`` = ONE sample per record, by the stage's ``reduce`` rule where it gives
+                several (``None`` for a record that gives none); the stage's own ``per`` = the list of a record's
+                samples, what the records :class:`ModelStage` makes of them hold.
         """
-        op = self._op(to)
+        op = self._op(to, per)
         entry = op.stage.entry
 
         def one(record: Record) -> Any:
             result = op(record)
+            if isinstance(result, list):
+                return [made[entry] for made in result]
             return None if result is None else result[entry]
 
         if isinstance(records, Mapping):

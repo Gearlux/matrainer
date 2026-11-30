@@ -164,7 +164,8 @@ The predict step's `kind` gives `type` and `per` where it fixes them:
 
 A package may declare stages of its own beside these. Each stage names a top-level step of the graph and an
 entry; `type`, `frame` (`record` or `model`) and `per` (what one record gives there: `record`, or what there are
-several of) are for the reader, and anything else written (a `stride`) is kept. A stage naming a step the graph
+several of) are for the reader, `reduce` names how a stage of several gives one sample (see "A stage of several"
+below), and anything else written (a `stride`) is kept. A stage naming a step the graph
 does not have, and stages without an `output`, are refused when the package is written. The package file lists
 the stages in the order a record meets them.
 
@@ -201,6 +202,99 @@ model.space_id("latent")                     # 'b41f0c…'
 An `AnalysisModel` builds the package's graph once, at the first stage it reads, and every stage it reads
 afterwards shares it: the weights are read once. Asking what the package holds — `stages()`, `space_id()`,
 `gradient_paths()` — builds nothing.
+
+### A stage of several: a record per sample, or one sample by the stage's rule
+
+A stage says what one record gives there (`per`): one value (`record`), or several — a detector's detections, a
+windowing model's windows. A stage of several may also name the rule that makes ONE sample of them (`reduce`). The
+rule is written in the package, so every analysis that needs one sample per record reads the same one:
+
+```yaml
+stages:
+  model_output: {frame: record, reduce: mean}        # per: detection is read off the predict step
+  output:       {frame: record, reduce: deciding}
+```
+
+`AnalysisModel(path).stages()["output"].reduce` is then `'deciding'`. `ModelStage(per=)` says at which level a
+stage is read:
+
+| `per` | What the op gives |
+| --- | --- |
+| blank (default) | the record as the stage's step wrote it: the several in one entry |
+| the stage's own (`detection`, `window`) | one record per sample, each derived from the record it was read from |
+| `record` | one sample per record, by the stage's `reduce` rule |
+
+**A record per sample.** It is recordstream's derived record: the sample under the stage's entry (and under
+`output`, when set), the id `<record id>@<entry>.<place>` (recordstream's `derive` and `box_region`) and the record's
+id as `parent_id`. Nothing else of the record comes along. A set of boxes is made records by recordstream's
+`BoxesToRecords` itself, so a detection read this way is the record `BoxesToRecords` makes of that box. Any other
+value gives its rows: an array's or a list's rows, and for a mapping of arrays (a model's own answer) a mapping of
+each array's row. The op then makes several records of one: the steps after it run once per sample, a pipeline
+holding it can only be iterated, and the records must carry their id (read the dataset through `IdentifiedSource`).
+A record that gives no sample gives no record.
+
+```yaml
+- !class:matrainer.model_stages.ModelStage {path: runs/a/package, to: output, per: detection}
+```
+
+**One sample per record.** The stage names the rule; the reader only asks for `per: record`:
+
+- `mean` — the mean of the samples: of an array's rows, or of each array of a mapping.
+- `deciding` — the sample the model's answer was decided on: the one that scores highest, the first of a tie (a
+  detector's best detection, a voting classifier's winning window). The scores are the value's own: a `Boxes`'
+  `scores`, or the `scores` of a mapping of arrays.
+
+The record keeps its id and its other entries; the stage's entry holds the one sample. A record that gives no
+sample is dropped. `AnalysisModel.transform(records, to=, per=)` takes the same `per`: `record` gives the one sample,
+the stage's own `per` the list of a record's samples.
+
+Measured on 2026-11-30 on a COCO-trained torchvision Faster R-CNN (`fasterrcnn_resnet50_fpn_v2`) written as a
+package, its score cut at 0.5, on one street picture (810 wide, 1080 high) of a bus and four people:
+
+```python
+stage = ModelStage(path="runs/a/package", to="output", per="detection")
+made = stage(record)                  # record["record_id"] == '$DATA_ROOT#pictures/bus.jpg'
+len(made)                             # 6 — the output held 6 boxes: 4 people, the bus, a tie
+made[1]["record_id"]                  # '$DATA_ROOT#pictures/bus.jpg@predictions.1'
+made[1]["parent_id"]                  # '$DATA_ROOT#pictures/bus.jpg'
+sorted(made[1])                       # ['parent_id', 'predictions', 'record_id']
+made[1]["predictions"].scores         # [0.9991518259048462] — the bus
+
+model = AnalysisModel("runs/a/package")
+best = model.transform(record, to="output", per="record")    # reduce: deciding
+best.boxes                            # [[53.44, 401.78, 235.58, 907.62]] (rounded here) — a person
+best.scores                           # [0.9991590976715088], the highest of the 6
+model.transform(record, to="model_output", per="record")     # reduce: mean, over the 29 rows of the raw answer
+# {'boxes': array([287.6308, 455.1736, 370.4536, 603.0124]), 'scores': 0.30867872, 'labels': 19.862068965517242}
+```
+
+- The 6 records were equal to the ones `BoxesToRecords(boxes: predictions)` made of the same output.
+- The detector's own answer (`model_output`, before the cut) gave 29 records, `…@raw.0` to `…@raw.28`.
+- `deciding` on `model_output` gave the same person at 0.999 as on `output`.
+- The `mean` of a detector's answer is a box no detection has, a score of 0.309 and a "label" of 19.862: numbers
+  without a meaning. `mean` is for samples that are vectors, such as an embedding per window.
+
+Only the detector was measured on a real model. No package gives windows or queries yet; the tests read them from a
+small stand-in model (`tests/test_model_stages.py`).
+
+What is refused, and what the refusal says to write instead:
+
+| What | When | What to write instead |
+| --- | --- | --- |
+| a `reduce` that is no rule (`reduce: median`) | the package is written | `reduce: mean` or `reduce: deciding` |
+| a `reduce` on a stage of one value (`per: record`) | the package is written | no `reduce`, or what the stage gives several of |
+| `per: record` on a stage of several that names no rule | the stage is read | a `reduce` for the stage, or `per: <its per>` |
+| another kind of several (`per: window` on a stage per detection) | the stage is read | the stage's own `per`, `per: record`, or no `per` |
+| `reduce: mean` on a set of boxes | the stage is read | `reduce: deciding` |
+| `reduce: deciding` on a value without scores | the stage is read | `reduce: mean` |
+| `per: window` on a value with no rows (a `Label`) | the stage is read | `per: record` for the stage |
+
+For example, `stages: {output: {reduce: median}}` is refused with:
+
+```text
+PackageModel: stage 'output' declares `reduce: median`, which is no rule — write `reduce: mean` (the mean of the
+stage's samples) or `reduce: deciding` (the sample that scores highest)
+```
 
 ### The network step alone, with gradients
 

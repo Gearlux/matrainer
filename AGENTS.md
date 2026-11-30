@@ -195,6 +195,17 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   settled, never from a rule of its own. An `AnalysisModel` builds the graph ONCE (`load_package_graph`) and hands
   it to every stage it reads; `stages()`, `space_id()` and `gradient_paths()` read the graph as written and build
   nothing (`tests/test_model_stages.py::TestAStageRunsAndLoadsOnlyWhatItNeeds`).
+- A stage of several (`per:` not `record`) is read at a level by ONE setting, `ModelStage(per=)` (and
+  `AnalysisModel.transform(per=)`), never a second op. The stage's own `per` gives a record per sample: recordstream's
+  derived record (`derive`, `box_region`: `<record id>@<entry>.<place>`, `parent_id`, nothing else of the record), a
+  set of boxes made records by `BoxesToRecords` itself — never a naming or a box cut of matrainer's own. `record`
+  gives ONE sample per record by the stage's `reduce:` (`mean`; `deciding` = the highest-scoring sample, the first of
+  a tie, by the value's own scores), which `PackageModel` writes and `stages()` reports — never a rule the reader
+  names. A rule that is none, or on a stage of one value, is refused when the package is written; one sample of a
+  stage naming no rule, another kind of several, a mean of boxes and `deciding` without scores when it is read, each
+  naming what to write. `EXPANDS` follows `per`; `__call__` is typed `Any`, so its callers' indexing still types
+  (`tests/test_model_stages.py::TestAStageNamesItsReduceRule`, `::TestTheManyOfAStageAreRecords`,
+  `::TestOneSamplePerRecordByTheStagesRule`). §17.
 - `stage_space_id` hashes the markers of the steps that decide the stage's record — `_steps_needed`, the steps a
   value is bound from included — the weights by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step
   after the stage never changes it. Two different datas under one id is the one thing it must never give

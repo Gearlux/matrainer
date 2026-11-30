@@ -274,7 +274,7 @@ class PackageModel:
             package file; empty = the package names none.
         description: One line saying what the model is, for a reader of the package file.
         stages: The named points of the graph an analysis may read: stage name -> ``{step, entry, type, frame,
-            per}`` (``matrainer.model_stages``). The standard three (``model_input``, ``model_output``,
+            per, reduce}`` (``matrainer.model_stages``). The standard three (``model_input``, ``model_output``,
             ``output``) are read off the graph's predict step, so only what the graph cannot say is written
             here — a stage's ``frame``, a ``type``, a stage inside the network — and a written field wins.
             Empty = the stages the graph gives; none for a graph without a predict step.

@@ -53,6 +53,16 @@ All notable changes to this project are documented here. The format follows
   from inside a `Derive`, each with the reason in words. A kept row does not follow an edited annotation, so an app
   whose annotations can change refuses such a graph; the page shows the layout that follows an edit (the model's
   answer kept, the metric computed from it).
+- **A stage of several is read as records, or as one sample by the package's rule** — `ModelStage(per=)` reads a
+  stage at a level. The stage's own `per` (`detection`, `window`) gives one record per sample, derived from the
+  record it was read from: the sample, the id `<record id>@<entry>.<place>` and `parent_id` (recordstream's
+  `derive`; a set of boxes through its `BoxesToRecords`). `per: record` gives one sample per record by the rule the
+  stage declares, `reduce: mean` (the mean of the samples) or `reduce: deciding` (the one that scores highest).
+  `PackageModel` writes `reduce` into `package.yaml`, `AnalysisModel.stages()` reports it and
+  `AnalysisModel.transform(per=)` reads at the same levels. An unknown rule, and a rule on a stage of one value per
+  record, are refused when the package is written
+  ([`docs/model-packages.md`](https://github.com/Gearlux/matrainer/blob/main/docs/model-packages.md)). Every
+  `ModelStage` is now named with its `per`, so rows a `Derive` kept around one are computed once more.
 
 ## [0.1.0a3] — 2026-11-26
 
