@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Sequence
 
 import numpy as np
 import pytest
-from confluid import configurable
+from confluid import PartialClass, configurable
 from recordstream.algorithm import Input, Output, Param
 from recordstream.items import Boxes, Image
 from recordstream.ops.derive import Derive
@@ -34,6 +34,8 @@ from recordstream.storage.derived import DerivedStore
 from matrainer.record_metrics import (
     MetricNeeds,
     RecordMetric,
+    as_record_metric,
+    batch_rows,
     folded,
     kept_rows,
     kept_truth_metrics,
@@ -160,6 +162,64 @@ class TestTheKnownAnswer:
         """Record a's second detection overlaps its object by 440 / 480 pixels."""
         assert _row(SmallObjectRecall(iou=0.95), "a")["small_found"] == 1
         assert _row(SmallObjectRecall(iou=0.9), "a")["small_found"] == 2
+
+
+# ---------------------------------------------------------------------------
+# The known answer as a training loop holds it: one array per record
+# ---------------------------------------------------------------------------
+class ObjectRecall(RecordMetric):
+    """The known answer for a model that gives arrays: two places per record, ``target`` 1 where an object is
+    annotated, ``predictions`` the score at each place; a score of 0.5 or more finds the object."""
+
+    predictions: np.ndarray = Input(doc="The score at each place.")
+    target: np.ndarray = Input(doc="1 where an object is annotated.")
+    objects: int = Output(doc="Annotated objects.")
+    found: int = Output(doc="Those found.")
+
+    def compute(self) -> Dict[str, Any]:
+        objects = np.asarray(self.target).reshape(-1) > 0.5
+        found = objects & (np.asarray(self.predictions).reshape(-1) >= 0.5)
+        return {"objects": int(objects.sum()), "found": int(found.sum())}
+
+    def fold(self, rows: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
+        objects = sum(row["objects"] for row in rows)
+        return {"object_recall": sum(row["found"] for row in rows) / objects if objects else float("nan")}
+
+
+#: Records a, b and c as arrays — the scores a model gives and the annotated places: 2 of 2 objects found, 0 of 1,
+#: 1 of 2.
+SCORES = np.array([[0.9, 0.8], [0.1, 0.0], [0.7, 0.2]], dtype="float32")
+OBJECTS = np.array([[1.0, 1.0], [1.0, 0.0], [1.0, 1.0]], dtype="float32")
+
+
+def object_rows() -> List[Dict[str, Any]]:
+    """Each record's row of :class:`ObjectRecall`, computed directly."""
+    metric = ObjectRecall()
+    return [dict(metric.run(predictions=scores, target=objects)) for scores, objects in zip(SCORES, OBJECTS)]
+
+
+class TestTheKnownAnswerAsArrays:
+    def test_the_fold_is_neither_the_mean_of_the_records_nor_the_mean_of_two_batches(self) -> None:
+        """Three records in batches of two: what a loop that averages would report instead."""
+        rows = object_rows()
+        assert [(row["objects"], row["found"]) for row in rows] == [(2, 2), (1, 0), (2, 1)]
+        assert ObjectRecall().fold(rows) == {"object_recall": pytest.approx(0.6)}
+        assert sum(row["found"] / row["objects"] for row in rows) / 3 == pytest.approx(0.5)
+        by_batch = [ObjectRecall().fold(batch)["object_recall"] for batch in (rows[:2], rows[2:])]
+        assert sum(by_batch) / 2 == pytest.approx(7 / 12)
+
+    @pytest.mark.parametrize("sizes", [(3,), (2, 1), (1, 1, 1)], ids=["one batch", "2 + 1", "one by one"])
+    def test_batch_rows_gives_each_records_row_whatever_the_batches(self, sizes: Sequence[int]) -> None:
+        metric, rows, start = ObjectRecall(), [], 0
+        for size in sizes:
+            rows += batch_rows(metric, SCORES[start : start + size], OBJECTS[start : start + size], "AnyLoop")
+            start += size
+        assert rows == object_rows()
+
+    def test_a_marker_a_config_wrote_is_built_and_anything_else_refused(self) -> None:
+        assert isinstance(as_record_metric(PartialClass(ObjectRecall), "AnyLoop"), ObjectRecall)
+        with pytest.raises(TypeError, match="AnyLoop: `metric` must be a RecordMetric, got NoneType"):
+            as_record_metric(None, "AnyLoop")
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,6 @@ which made a deliberately Lightning-free backend depend on Lightning. ``matraine
 re-exports every name so its public surface is unchanged.
 """
 
-import dataclasses
 import importlib
 import inspect
 from collections.abc import Mapping
@@ -29,12 +28,11 @@ import torch
 from confluid import Partial, PartialClass, configurable, flow
 from confluid.fluid import Fluid
 from loggair import get_logger
-from recordstream.algorithm import AlgorithmSlot, algorithm_spec
 from torch import Tensor
 from torchmetrics import Metric, MetricCollection
 
 from matrainer.artifacts import write_metrics_sidecar
-from matrainer.record_metrics import PREDICTIONS, TARGET, RecordMetric, declared_item, metric_needs
+from matrainer.record_metrics import RecordMetric, as_record_metric, batch_rows
 
 logger = get_logger(__name__)
 
@@ -331,30 +329,9 @@ def _as_numpy(value: Any) -> Any:
         return value.detach().cpu().numpy()
     if isinstance(value, Mapping):
         return {key: _as_numpy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_as_numpy(item) for item in value]
     return value
-
-
-def _as_input(slot: AlgorithmSlot, value: Any) -> Any:
-    """What a loop handed for one record, as the metric's input ``slot`` declares it.
-
-    Tensors become numpy arrays. Where the input is declared as an item type and the loop handed something
-    else, the item is built from it: a mapping gives the item's fields of the same names (a detector's
-    ``{boxes, scores, labels}`` is a ``Boxes``; a key the item has no field for is left out), any other value
-    is the item's one value (a class id is a ``Label``). An input that is no item type gets the value as it is.
-    """
-    plain = _as_numpy(value)
-    wanted = declared_item(slot.annotation)
-    if wanted is None or isinstance(plain, wanted):
-        return plain
-    if isinstance(plain, Mapping):
-        if not dataclasses.is_dataclass(wanted):
-            raise TypeError(
-                f"TorchRecordMetric: the loop handed a mapping ({', '.join(sorted(map(str, plain)))}) for the input "
-                f"{slot.name!r}, which is declared as {wanted.__name__} — an item with no fields to take them"
-            )
-        names = {field.name for field in dataclasses.fields(wanted)}
-        return wanted(**{key: item for key, item in plain.items() if key in names})
-    return wanted(plain)
 
 
 @configurable(role="metric", framework="torch")
@@ -371,9 +348,9 @@ class TorchRecordMetric(Metric):
 
     ``update(preds, target)`` reads a batch one record at a time: record ``i`` is ``preds[i]`` and
     ``target[i]``, whatever holds them (a stacked tensor, a list of per-picture dicts). Each becomes the
-    metric's ``predictions`` and ``target`` input (see :func:`_as_input`), the metric gives the record's row,
-    and the row is kept. ``compute()`` is the metric's ``fold`` over every kept row, each value a tensor,
-    named as the metric names it — a collection reports ``<split>/<name>``.
+    metric's ``predictions`` and ``target`` input (see :func:`~matrainer.record_metrics.batch_rows`), the
+    metric gives the record's row, and the row is kept. ``compute()`` is the metric's ``fold`` over every
+    kept row, each value a tensor, named as the metric names it — a collection reports ``<split>/<name>``.
 
     The rows are kept in this process as plain Python values, not as torchmetrics states: a row holds
     whatever numbers the metric gives, exactly. So an evaluation spread over several processes is refused
@@ -393,14 +370,8 @@ class TorchRecordMetric(Metric):
         self._rows: List[Mapping[str, Any]] = []
 
     def _record_metric(self) -> RecordMetric:
-        metric = flow(self.metric) if isinstance(self.metric, Fluid) else self.metric
-        if not isinstance(metric, RecordMetric):
-            raise TypeError(
-                f"TorchRecordMetric: `metric` must be a RecordMetric, got {type(metric).__name__}. "
-                "Wire one into the slot: `metric: !class:<your metric class>`."
-            )
-        self.metric = metric
-        return metric
+        self.metric = as_record_metric(self.metric, "TorchRecordMetric")
+        return self.metric
 
     def update(self, preds: Any, target: Any) -> None:
         """Score one batch: a row per record, kept for :meth:`compute`."""
@@ -409,26 +380,7 @@ class TorchRecordMetric(Metric):
                 "TorchRecordMetric folds its rows in one process, and this evaluation is spread over several "
                 "(torch.distributed is initialized). Evaluate in one process."
             )
-        metric = self._record_metric()
-        metric_needs(metric)  # refuses a metric that reads no predictions, in its own words
-        slots = {slot.name: slot for slot in algorithm_spec(metric).inputs}
-        beyond = sorted(name for name, slot in slots.items() if slot.required and name not in (PREDICTIONS, TARGET))
-        if beyond:
-            raise TypeError(
-                f"{type(metric).__name__} also reads {beyond[0]!r}, which a training loop does not hand a metric; "
-                "run it over records instead (it is an op)"
-            )
-        compares = TARGET in slots
-        if compares and len(preds) != len(target):
-            raise ValueError(
-                f"TorchRecordMetric: {len(preds)} predictions and {len(target)} targets — a batch holds one of "
-                "each per record"
-            )
-        for index, one in enumerate(preds):
-            inputs = {PREDICTIONS: _as_input(slots[PREDICTIONS], one)}
-            if compares:
-                inputs[TARGET] = _as_input(slots[TARGET], target[index])
-            self._rows.append(metric.run(**inputs))
+        self._rows.extend(batch_rows(self._record_metric(), _as_numpy(preds), _as_numpy(target), "TorchRecordMetric"))
 
     def _fold(self, rows: Sequence[Mapping[str, Any]]) -> Dict[str, Tensor]:
         values = self._record_metric().fold(rows)

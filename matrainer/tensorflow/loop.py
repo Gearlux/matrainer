@@ -43,7 +43,7 @@ import os
 os.environ.setdefault("KERAS_BACKEND", "tensorflow")  # BEFORE tensorflow/keras load — see the docstring
 
 from pathlib import Path  # noqa: E402
-from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union, cast  # noqa: E402
+from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Tuple, Union, cast  # noqa: E402
 
 import numpy as np  # noqa: E402
 import tensorflow as tf  # noqa: E402
@@ -295,7 +295,16 @@ class TensorFlowRunnable(KerasTrainerRunnable):
             metric.reset_state()
 
     def _metric_results(self, split: str) -> Dict[str, float]:
-        return {metric.name: float(metric.result()) for metric in self._metric_objects.get(split, [])}
+        """Each metric's result under its name — a metric that answers a dict, by the dict's names, as Keras' own
+        ``model.evaluate`` reports it (a record metric answers its fold's)."""
+        results: Dict[str, float] = {}
+        for metric in self._metric_objects.get(split, []):
+            value = metric.result()
+            if isinstance(value, Mapping):
+                results.update({name: float(item) for name, item in value.items()})
+            else:
+                results[metric.name] = float(value)
+        return results
 
     def _run_epoch(
         self, dataset: Any, step: Callable[..., Any], callbacks: Any = None, split: str = "train"

@@ -1722,3 +1722,75 @@ manifest["metrics"]["val/mae"]      # the number it was chosen by
 An entry kind for a file a runnable reports by a generic name (an export folder, a predictions location); a size and
 digest per output file. What you may not do: write `metrics` from a trainer where the runnable can be read at the
 run's end; hold the runnable strongly; record a local output by a relative path; list a sidecar another run stamped.
+
+---
+
+## 19. A record metric in every trainer, through an adapter in each framework's own protocol (2026-11-30)
+
+### Context
+
+Record 16 put a record metric into the torch trainers as `TorchRecordMetric`. The other five machinery bases took a
+metric in their own vocabulary: a Keras metric object, a fastai `Metric`, a `Trainer`'s `compute_metrics`, and in
+the jax and mlx loops a name the task resolves. None of them could score a record metric, and their own ways of
+scoring average: fastai's `AvgMetric` weighs each batch's value by its size, and a task's per-batch callable in the
+jax and mlx loops is averaged over batches. On three records with 2 of 2, 0 of 1 and 1 of 2 objects found, in a
+batch of two and a batch of one, the fold is 0.6; the mean of the two batches was 0.583, fastai's `AvgMetric` gave
+0.611 and the mean of the three records 0.5 (measured 2026-11-30).
+
+### Decision
+
+One adapter per framework, in that framework's package, written out in the slot as `TorchRecordMetric` is:
+`KerasRecordMetric` (a `keras.metrics.Metric`, also the TensorFlow loop's), `JaxRecordMetric`, `MlxRecordMetric`,
+`FastaiRecordMetric` (a fastai `Metric`) and `HuggingFaceRecordMetric` (a `compute_metrics`).
+
+- **The per-record split is written once.** `batch_rows` and `as_record_metric` moved out of `TorchRecordMetric`
+  into `matrainer.record_metrics`, framework-free: each adapter hands them plain values and keeps the rows.
+  `TorchRecordMetric` calls them too, so its refusals read as before.
+- **A loop with no metric protocol gets a default.** The jax and mlx loops ship no metric class, so their default
+  metric state hooks score the adapters among a split's slots; `HuggingFaceRunnable`'s default `_metrics_hook`
+  hands the `Trainer` the split's adapters, and none when there are none, as before. Every other entry of a slot
+  stays the task's vocabulary, so a task that overrides the hooks is untouched.
+- **fastai and Hugging Face reuse `TorchRecordMetric`.** Both run on torch; the adapter only translates the
+  protocol, and the several-processes refusal is torch's.
+- **Keras' engines are measured, not assumed.** Rows are Python values. On the torch engine Keras runs a compiled
+  step as written. On the tensorflow engine the update runs through `tf.py_function` inside a trace; the
+  TensorFlow loop reads `result()` outside the trace and gets the fold, while `model.compile` traces the step that
+  reads it, where no row exists yet, so that is refused unless the model runs eagerly. The jax engine traces every
+  metric update, also with `run_eagerly=True` (Keras builds compiled metrics through `jax.eval_shape`), so it is
+  refused. The TensorFlow loop's `_metric_results` reads a metric that answers a dict by the dict's names, as
+  Keras' own `model.evaluate` does.
+- **Keras' config of the metric stays JSON.** A config holding the record metric made `model.save` fail (a
+  `ModelCheckpoint`). So `from_config` is refused, and the TensorFlow loop shares the instance between splits
+  instead of cloning it: safe, because each pass resets the rows before it runs.
+
+### Consequences
+
+Measured on 2026-11-30 with the three records as arrays and an identity model: `KerasRunnable` on the torch engine,
+the TensorFlow loop, a model compiled with `run_eagerly=True` on the tensorflow engine, the jax loop, the mlx loop,
+a fastai validation and a Hugging Face `Trainer` (also with `batch_eval_metrics`) each reported 0.6.
+
+fastai names its columns before the first batch, so a fastai column is the record metric's class name in fastai's
+spelling (`SmallObjectRecall`: `small_object_recall`), not the fold's name, and a fold of several numbers is
+refused. Every adapter refuses an evaluation on several processes, each by its framework's own count. The
+Hugging Face `Trainer` gathers every process's predictions before `compute_metrics`, so that refusal is stricter
+than it needs to be there; it stays until a run on several processes is measured. A task that overrides the jax or
+mlx state hooks, or the `_metrics_hook`, does not score a record metric in its slots until it calls the default.
+
+### Example
+
+```python
+from matrainer.jax import JaxRecordMetric
+
+runnable = MyJaxTask(model=model, batch_size=2, task="evaluate", val_metrics=[JaxRecordMetric(metric=ObjectRecall())])
+runnable.val_set = three_records
+runnable.run()
+runnable.computed_metrics          # {'val/loss': 0.2900000140070915, 'val/object_recall': 0.6}
+```
+
+### What you may change
+
+A `run_eagerly` setting on `KerasRunnable`; Keras metric variables or a host callback for the jax engine; the
+several-processes refusal of the Hugging Face adapter, after a measured run; a fastai name taken from the fold once
+fastai reads names after a batch. What you may not do: average per-batch values where a fold is meant; write the
+per-record split a second time in an adapter; score a slot entry that is not a record metric in a base's default
+hooks; or put an object that is not JSON into a Keras metric's config.

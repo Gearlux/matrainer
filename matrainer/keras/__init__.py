@@ -122,12 +122,14 @@ _LAZY_NAMES = {
     "KerasLoss": "matrainer.keras.runnable",
     "KerasMetric": "matrainer.keras.runnable",
     "KerasOptimizer": "matrainer.keras.runnable",
+    "KerasRecordMetric": "matrainer.keras.record_metric",
 }
 
 __all__ = [
     "KerasLoss",
     "KerasMetric",
     "KerasOptimizer",
+    "KerasRecordMetric",
     "KerasRunnable",
     "KerasTrainerRunnable",
     "keras_tracking_callback",

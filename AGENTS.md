@@ -346,6 +346,16 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   `MetricsSpec` do not know record metrics. Its rows are a plain list, not torchmetrics states, so it overrides
   `forward` (torchmetrics' own would drop the kept rows) and refuses an evaluation on several processes; a metric
   beside it gives what it gives alone (`tests/test_torch_record_metric.py`).
+- Every other trainer takes a record metric through ONE adapter in its framework's package, written out in the slot
+  (§19): `KerasRecordMetric` (also the TensorFlow loop's), `JaxRecordMetric`, `MlxRecordMetric`, `FastaiRecordMetric`,
+  `HuggingFaceRecordMetric`. The per-record split is `record_metrics.batch_rows` / `as_record_metric`, never a copy
+  in an adapter; fastai and Hugging Face go through `TorchRecordMetric`. The jax/mlx default state hooks and the
+  Hugging Face default `_metrics_hook` score the adapters of a split's slots and nothing else. Keras: rows through
+  `tf.py_function` inside a trace, a traced `result()` and the jax engine refused in words, `from_config` refused so
+  `model.save` works. fastai's column is the class name (`class2attr`), one number. Each adapter's value is the fold
+  over a pass's rows, never a mean of batches, and each refuses several processes (`tests/test_record_metrics.py::TestTheKnownAnswerAsArrays`,
+  `tests/test_keras_record_metric.py`, `tests/test_jax_record_metric.py`, `tests/test_mlx_record_metric.py`,
+  `tests/test_fastai_record_metric.py`, `tests/test_huggingface_record_metric.py`).
 
 ## `matrainer.torch`, `matrainer.lightning`, `matrainer.keras`
 

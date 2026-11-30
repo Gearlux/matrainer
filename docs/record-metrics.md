@@ -1,6 +1,6 @@
 # Record metrics
 
-A metric your project or your workspace defines itself: a row per record, a fold over any set of rows, the rows kept by record id, and the same definition scored in a training loop.
+A metric your project or your workspace defines itself: a row per record, a fold over any set of rows, the rows kept by record id, and the same definition scored in every trainer of this package.
 
 Runnable twin: [`examples/record_metrics.py`](../examples/record_metrics.py) — three records scored by hand, a slice folded from kept rows without running the model, an edited annotation, and the metric in a torchmetrics collection.
 
@@ -310,3 +310,98 @@ processes, because the rows are folded in one process.
 
 The other metrics of the slot are untouched: a torchmetrics object beside a record metric gives the value it
 gives alone.
+
+## In the other trainers
+
+Every other trainer of this package takes a record metric in its own metric protocol, through an adapter
+written out in the slot, as `TorchRecordMetric` is. Each adapter keeps a row per record and gives the fold over
+the rows of a pass, under the fold's own names (fastai is the one exception, below).
+
+Measured on 2026-11-30 with the three records as arrays: a model that gives two scores per record, and a metric
+`ObjectRecall` that counts an annotated object as found when its score is at least 0.5 (2 of 2, 0 of 1, 1 of 2).
+Each trainer evaluated them in a batch of two records, then a batch of one. Each reported 0.6, where the mean of
+the two batches' values was 0.583 and the mean of the three records' values 0.5.
+
+| trainer | adapter | goes into | reported |
+| --- | --- | --- | --- |
+| `KerasRunnable`, torch engine | `matrainer.keras.KerasRecordMetric` | the compiled metrics | 0.6 |
+| `TensorFlowRunnable` | `matrainer.keras.KerasRecordMetric` | each split's metric objects | 0.6 |
+| `JaxLoopRunnable` | `matrainer.jax.JaxRecordMetric` | the loop's metric state | 0.6 |
+| `MlxLoopRunnable` | `matrainer.mlx.MlxRecordMetric` | the loop's metric state | 0.6 |
+| `FastaiRunnable` | `matrainer.fastai.FastaiRecordMetric` | the `Learner`'s metrics | 0.6 |
+| `HuggingFaceRunnable` | `matrainer.huggingface.HuggingFaceRecordMetric` | the `Trainer`'s `compute_metrics` | 0.6 |
+
+Each goes in a `metrics:`, `val_metrics:` or `test_metrics:` list:
+
+```yaml
+val_metrics:
+  - !lazy:matrainer.jax.JaxRecordMetric          # or the adapter of the trainer, from the table
+    metric: !class:myproject.metrics.SmallObjectRecall {max_side: 32}
+```
+
+### Keras and the TensorFlow loop (`matrainer[keras]`)
+
+`KerasRecordMetric` is a Keras metric whose `result()` is a dict, so `model.evaluate` reports every name of the
+fold. `KerasRunnable` on the torch engine printed, after the second batch:
+
+```text
+2/2 ━━━━━━━━━━━━━━━━━━━━ 0s 2ms/step - object_recall: 0.6000 - loss: 0.2650
+```
+
+After the first batch the bar showed 0.6667, the fold of the first two records. `computed_metrics` held
+`val/object_recall: 0.6`.
+
+The rows are kept in Python, and Keras traces its steps on two engines (each measured 2026-11-30):
+
+| engine | `KerasRunnable`, a compiled model | `TensorFlowRunnable` |
+| --- | --- | --- |
+| torch | works: Keras runs the steps as written | needs the tensorflow engine |
+| tensorflow | refused in words: Keras traces the step that reads the metric. A model compiled with `run_eagerly=True` works (0.6) | works (0.6): the traced step keeps the rows through `tf.py_function`, and the loop reads the metric outside the trace |
+| jax | refused in words: Keras traces every metric update, also with `run_eagerly=True` | needs the tensorflow engine |
+
+Not built: `KerasRunnable` on the tensorflow and jax engines. It sets no `run_eagerly`.
+
+A model compiled with the metric still saves (`model.save`, what a `ModelCheckpoint` does): its Keras config does
+not hold the record metric. So `from_config` is refused, and `TensorFlowRunnable` shares one instance between its
+splits instead of cloning it. That is safe: each pass resets the rows before it runs.
+
+### JAX and MLX (`matrainer[jax]`, `matrainer[mlx]`)
+
+The loop scores the record metrics among a split's slots itself. Its default metric state hooks hand each one the
+batch's outputs and targets (`arrays[1]`), and report its fold at the end of the pass. An evaluation printed:
+
+```python
+{'val/loss': 0.2900000140070915, 'val/object_recall': 0.6}       # JaxLoopRunnable
+{'val/loss': 0.28999999910593033, 'val/object_recall': 0.6}      # MlxLoopRunnable
+```
+
+A name in the same slot (`"accuracy"`) is still the task's to resolve. A task that overrides the three state
+hooks scores its slots its own way, record metrics included.
+
+### fastai (`matrainer[fastai]`)
+
+`FastaiRecordMetric` is a fastai `Metric` in the `Learner`'s metrics. A validation printed
+`{'val/loss': 0.26499998569488525, 'val/object_recall': 0.6000000238418579}`. fastai's own `AvgMetric` over the
+same recall gave 0.611: it weighs each batch's value by the batch's size.
+
+- fastai names its columns before the first batch, so the column is the record metric's class name, as fastai
+  names a metric class: `SmallObjectRecall` gives `small_object_recall`, `SmallRecallMetric` gives
+  `small_recall`. It is not the fold's name.
+- A column holds one number. A fold that gives several is refused, naming them.
+
+### Hugging Face (`matrainer[huggingface]`)
+
+`HuggingFaceRunnable` hands the `Trainer` the record metrics of the split's slots as its `compute_metrics`; with
+none, it hands none, as before. The `Trainer` reported `eval_object_recall`, recorded as
+`val/object_recall: 0.6000000238418579`. It was the same with `batch_eval_metrics: true` on
+`training_arguments`, where the `Trainer` hands over one batch at a time and asks for the fold on the last.
+
+A task that writes its own `_metrics_hook` scores its slots its own way.
+
+### What every adapter refuses
+
+The same as `TorchRecordMetric`: an empty `metric`, a metric that reads more than a loop hands over,
+predictions and targets of different lengths, and an evaluation spread over several processes. Each finds the
+processes in its own framework: `torch.distributed` (torch, fastai, Hugging Face, and Keras on the torch engine),
+a multi-worker strategy (Keras on the tensorflow engine), `jax.process_count()`, and the size of the
+`mx.distributed` group.

@@ -131,7 +131,7 @@ run, and list several trackers to log to all of them at once — see
 | [The trainer API](https://github.com/Gearlux/matrainer/blob/main/docs/trainer-api.md) | the four layers, and the checkpoint policies each framework translates |
 | [Tracking a Lightning run](https://github.com/Gearlux/matrainer/blob/main/docs/lightning.md) | the three hookup styles and when to use each |
 | [Metrics](https://github.com/Gearlux/matrainer/blob/main/docs/metrics.md) | per-split slots, the metrics a loop cannot average, metric names, non-scalar reporting |
-| [Record metrics](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md) | a metric of your own: a row per record, a fold over rows, kept by record id, scored in a training loop |
+| [Record metrics](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md) | a metric of your own: a row per record, a fold over rows, kept by record id, scored in every trainer |
 | [`matrainer.torch`](https://github.com/Gearlux/matrainer/blob/main/docs/torch.md) | checkpoint loading, `resolve_device`, the dump spellings |
 | [Model packages](https://github.com/Gearlux/matrainer/blob/main/docs/model-packages.md) | a model as a folder: graph, weights, class names |
 | [Building a project CLI](https://github.com/Gearlux/matrainer/blob/main/docs/cli.md) | the CLI factory and a project's frameworks table |

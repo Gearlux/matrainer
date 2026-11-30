@@ -245,6 +245,7 @@ module = [
     "tensorflow.*",
     "coolname.*",
     "fastai.*",
+    "fastcore.*",
     "transformers.*",
     "jax.*",
     "flax.*",

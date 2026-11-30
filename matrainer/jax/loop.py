@@ -46,7 +46,9 @@ from recordstream.keras import RecordSequence
 from recordstream.runnable import RunnableTask
 
 from matrainer.artifacts import write_metrics_sidecar
+from matrainer.jax.record_metric import JaxRecordMetric
 from matrainer.metric_names import MetricNames, as_metric_names
+from matrainer.metric_slots import merge_metric_specs
 from matrainer.runnable import TrainerRunnable
 from matrainer.tracking.base import Tracker
 from matrainer.tracking.provenance import ending_the_run, log_run_context
@@ -316,26 +318,40 @@ class JaxLoopRunnable(TrainerRunnable):
 
     # ---- the metric state hooks (the task's accumulation vocabulary) ------------------------- #
     def _new_split_state(self, split: str) -> Any:
-        """One split's fresh metric accumulator state — ``None`` (the default) scores nothing.
+        """One split's fresh metric accumulator state.
 
         Zeroed once per EPOCH by the driver, never per batch: a metric a hand-written loop
         cannot average (macro-F1, mean IoU, PSNR) accumulates across the whole pass and
-        reduces once (``matrainer.metric_functions``).
+        reduces once (``matrainer.metric_functions``). The default is the
+        :class:`~matrainer.jax.record_metric.JaxRecordMetric` entries of the split's slots, reset;
+        every other entry is the task's vocabulary and left to a task that overrides the three
+        state hooks.
         """
-        return None
+        spec = merge_metric_specs(self.metrics, getattr(self, f"{split}_metrics")) or []
+        state = [entry for entry in (flow(entry) for entry in spec) if isinstance(entry, JaxRecordMetric)]
+        for metric in state:
+            metric.reset()
+        return state
 
     def _score_batch(self, state: Any, outputs: Any, arrays: Tuple[Any, ...], split: str) -> None:
         """Fold ONE batch into the split's state. ``outputs`` is the step's aux (``None`` for
-        a bare-loss step); ``arrays`` is the batch tuple the step was splatted with."""
+        a bare-loss step); ``arrays`` is the batch tuple the step was splatted with. The
+        default hands the record metrics the outputs and the batch's targets (``arrays[1]``)."""
+        for metric in state or []:
+            metric.update(outputs, arrays[1] if len(arrays) > 1 else None)
 
     def _split_scores(self, state: Any, split: str, step: Optional[int] = None) -> Dict[str, float]:
         """Reduce a split's state into UNPREFIXED scalars, once per epoch/pass.
 
         The driver prefixes with ``<split>/``. A task with non-scalar values (a per-class
         vector) reports them to the trackers' text channel from HERE — ``step`` is the epoch
-        for that channel's axis — and returns only the scalars.
+        for that channel's axis — and returns only the scalars. The default is each record
+        metric's fold over the pass's rows, by the fold's own names.
         """
-        return {}
+        scores: Dict[str, float] = {}
+        for metric in state or []:
+            scores.update(metric.compute())
+        return scores
 
     # ---- the epoch driver -------------------------------------------------------------------- #
     def _train_epoch(self, sequence: RecordSequence, train_step: Any, optimizer: Any, epoch: int) -> Dict[str, float]:

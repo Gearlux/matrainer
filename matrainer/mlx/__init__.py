@@ -2,8 +2,9 @@
 
 One member: :class:`~matrainer.mlx.loop.MlxLoopRunnable`, the owned-loop machinery base for
 Apple's MLX — the jax sibling in hook surface, with the engine's three facts (unified memory,
-lazy arrays forced by ``mx.eval``, train/eval as module STATE) in the loop. Resolved LAZILY
-(PEP 562) so importing this package name costs nothing until the class is touched.
+lazy arrays forced by ``mx.eval``, train/eval as module STATE) in the loop — and
+:class:`~matrainer.mlx.record_metric.MlxRecordMetric`, a project's record metric in its metric slots. Resolved
+LAZILY (PEP 562) so importing this package name costs nothing until the class is touched.
 """
 
 from typing import Any
@@ -14,6 +15,7 @@ _LAZY_NAMES = {
     "MlxLoss": "matrainer.mlx.loop",
     "MlxMetric": "matrainer.mlx.loop",
     "MlxOptimizer": "matrainer.mlx.loop",
+    "MlxRecordMetric": "matrainer.mlx.record_metric",
     "as_mlx_loss": "matrainer.mlx.loop",
     "as_mlx_optimizer": "matrainer.mlx.loop",
 }
@@ -24,6 +26,7 @@ __all__ = [
     "MlxLoss",
     "MlxMetric",
     "MlxOptimizer",
+    "MlxRecordMetric",
     "as_mlx_loss",
     "as_mlx_optimizer",
 ]

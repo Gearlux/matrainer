@@ -49,7 +49,9 @@ from recordstream.runnable import RunnableTask
 from torch.utils.data import DataLoader
 
 from matrainer.artifacts import write_metrics_sidecar
+from matrainer.huggingface.record_metric import HuggingFaceRecordMetric
 from matrainer.metric_names import MetricNames, as_metric_names
+from matrainer.metric_slots import merge_metric_specs
 from matrainer.torch.runnable import TorchTrainerRunnable
 from matrainer.tracking.base import Tracker
 from matrainer.tracking.provenance import ending_the_run, log_run_context
@@ -209,11 +211,25 @@ class HuggingFaceRunnable(TorchTrainerRunnable):
 
         A ``Trainer`` holds a single hook, so the split is decided where the Trainer is
         BUILT — ``fit`` evaluates the validation split, ``test`` the held-out one — rather
-        than inside the hook, which cannot tell which dataset it was called on. ``None``
-        (the default) wires no hook: the Trainer then reports its loss only, which is what a
-        task that scores OUTSIDE the Trainer (detection's decode + torchmetrics pass) wants.
+        than inside the hook, which cannot tell which dataset it was called on. The default is
+        the :class:`~matrainer.huggingface.record_metric.HuggingFaceRecordMetric` entries of the
+        split's slots, answering together; with none, ``None`` wires no hook: the Trainer then
+        reports its loss only, which is what a task that scores OUTSIDE the Trainer (detection's
+        decode + torchmetrics pass) wants. Every other entry is the task's vocabulary, left to a
+        task that overrides this hook.
         """
-        return None
+        spec = merge_metric_specs(self.metrics, getattr(self, f"{split}_metrics")) or []
+        hooks = [entry for entry in (flow(entry) for entry in spec) if isinstance(entry, HuggingFaceRecordMetric)]
+        if not hooks:
+            return None
+
+        def compute_metrics(evaluation: Any, compute_result: bool = True) -> Dict[str, float]:
+            values: Dict[str, float] = {}
+            for hook in hooks:
+                values.update(hook(evaluation, compute_result=compute_result))
+            return values
+
+        return compute_metrics
 
     def _trainer_factory(self) -> Optional[Any]:
         """A ``Trainer`` SUBCLASS to build when the ``trainer`` slot was not overridden.

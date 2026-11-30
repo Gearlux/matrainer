@@ -9,7 +9,8 @@ A metric over records has two halves:
 The split is what makes one definition serve everywhere. The rows are computed once per record and kept
 (:class:`recordstream.ops.derive.Derive`, by record id), so the value over a slice of a dataset is the fold of
 that slice's rows and no model runs for it; an app sorts its records by a row's column; and a training loop
-keeps the rows of an epoch and folds them at its end (:class:`matrainer.torch.TorchRecordMetric`).
+keeps the rows of an epoch and folds them at its end (:class:`matrainer.torch.TorchRecordMetric`, and one adapter
+per other framework, each splitting a batch with :func:`batch_rows`).
 
 The value is a FOLD and never a mean of per-record values: three records with 2 of 2, 0 of 1 and 1 of 2 small
 objects found have a recall of 3 / 5 = 0.6, while their own recalls average 0.5.
@@ -52,11 +53,14 @@ framework-free loop and an app use it as they are; the torchmetrics side lives i
 It is not re-exported from the package root, which is the tracking surface.
 """
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from numbers import Real
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union, get_args
 
+from confluid import flow
+from confluid.fluid import Fluid
 from confluid.registry import get_registry, marks
 from loggair import get_logger
 from recordstream.algorithm import Algorithm, AlgorithmSlot, algorithm_spec
@@ -73,6 +77,8 @@ __all__ = [
     "TARGET",
     "MetricNeeds",
     "RecordMetric",
+    "as_record_metric",
+    "batch_rows",
     "declared_item",
     "folded",
     "kept_rows",
@@ -261,6 +267,82 @@ def offered_metrics(output: str, target: str = "", task: Optional[str] = None) -
     for row in rows:
         row["why"] = why_not(MetricNeeds(output=row["output"], target=row["target"]), output, target)
         row["offered"] = not row["why"]
+    return rows
+
+
+def as_record_metric(value: Any, owner: str) -> RecordMetric:
+    """The record metric a training loop's slot holds: a marker a config wrote is built, anything else refused.
+
+    Args:
+        value: The slot's ``metric``: an instance, or the marker a config wrote for one.
+        owner: The class holding the slot, named in the refusal.
+    """
+    metric = flow(value) if isinstance(value, Fluid) else value
+    if not isinstance(metric, RecordMetric):
+        raise TypeError(
+            f"{owner}: `metric` must be a RecordMetric, got {type(metric).__name__}. "
+            "Wire one into the slot: `metric: !class:<your metric class>`."
+        )
+    return metric
+
+
+def _as_input(slot: Any, value: Any, owner: str) -> Any:
+    """What a loop handed for one record, as the metric's input ``slot`` declares it.
+
+    Where the input is declared as an item type and the loop handed something else, the item is built from it: a
+    mapping gives the item's fields of the same names (a detector's ``{boxes, scores, labels}`` is a ``Boxes``; a
+    key the item has no field for is left out), any other value is the item's one value (a class id is a
+    ``Label``). An input that is no item type gets the value as it is.
+    """
+    wanted = declared_item(slot.annotation)
+    if wanted is None or isinstance(value, wanted):
+        return value
+    if isinstance(value, Mapping):
+        if not dataclasses.is_dataclass(wanted):
+            raise TypeError(
+                f"{owner}: the loop handed a mapping ({', '.join(sorted(map(str, value)))}) for the input "
+                f"{slot.name!r}, which is declared as {wanted.__name__} — an item with no fields to take them"
+            )
+        names = {field.name for field in dataclasses.fields(wanted)}
+        return wanted(**{key: item for key, item in value.items() if key in names})
+    return wanted(value)
+
+
+def batch_rows(metric: RecordMetric, predictions: Any, target: Any, owner: str) -> List[Dict[str, Any]]:
+    """The rows of one batch a training loop hands a metric: record ``i`` is ``predictions[i]`` and ``target[i]``.
+
+    The one per-record split every framework's adapter shares; the adapter hands over plain values (numpy arrays,
+    lists, mappings of them), never its framework's tensors.
+
+    Args:
+        metric: The record metric (:func:`as_record_metric`).
+        predictions: The batch's model output, indexable by record: a stacked array, a list of per-record values.
+        target: The batch's truth, the same way; never read when the metric declares no ``target``.
+        owner: The adapter, named in a refusal.
+
+    Raises:
+        TypeError: the metric reads an input a loop does not hand over, or a mapping cannot become its item.
+        ValueError: predictions and targets of different lengths.
+    """
+    metric_needs(metric)  # refuses a metric that reads no predictions, in its own words
+    slots = {slot.name: slot for slot in algorithm_spec(metric).inputs}
+    beyond = sorted(name for name, slot in slots.items() if slot.required and name not in (PREDICTIONS, TARGET))
+    if beyond:
+        raise TypeError(
+            f"{type(metric).__name__} also reads {beyond[0]!r}, which a training loop does not hand a metric; "
+            "run it over records instead (it is an op)"
+        )
+    compares = TARGET in slots
+    if compares and len(predictions) != len(target):
+        raise ValueError(
+            f"{owner}: {len(predictions)} predictions and {len(target)} targets — a batch holds one of each per record"
+        )
+    rows: List[Dict[str, Any]] = []
+    for index, one in enumerate(predictions):
+        inputs = {PREDICTIONS: _as_input(slots[PREDICTIONS], one, owner)}
+        if compares:
+            inputs[TARGET] = _as_input(slots[TARGET], target[index], owner)
+        rows.append(dict(metric.run(**inputs)))
     return rows
 
 

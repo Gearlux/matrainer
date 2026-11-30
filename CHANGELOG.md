@@ -53,6 +53,14 @@ All notable changes to this project are documented here. The format follows
   from inside a `Derive`, each with the reason in words. A kept row does not follow an edited annotation, so an app
   whose annotations can change refuses such a graph; the page shows the layout that follows an edit (the model's
   answer kept, the metric computed from it).
+- **A record metric in every trainer** — `KerasRecordMetric` (Keras' compiled metrics and the TensorFlow loop),
+  `JaxRecordMetric`, `MlxRecordMetric`, `FastaiRecordMetric` and `HuggingFaceRecordMetric` put a record metric in
+  each trainer's own metric slots; each reports the fold over an evaluation's rows, never a mean of batches. The
+  jax and mlx loops and `HuggingFaceRunnable` score the adapters of a split's slots by default. Keras' compiled
+  steps on the tensorflow and jax engines are refused in words, and a fastai column carries the metric's class
+  name. `batch_rows` and `as_record_metric` hold the per-record split every adapter shares; the TensorFlow loop
+  reports a metric that answers a dict by the dict's names
+  ([`docs/record-metrics.md`](https://github.com/Gearlux/matrainer/blob/main/docs/record-metrics.md#in-the-other-trainers)).
 - **A stage of several is read as records, or as one sample by the package's rule** — `ModelStage(per=)` reads a
   stage at a level. The stage's own `per` (`detection`, `window`) gives one record per sample, derived from the
   record it was read from: the sample, the id `<record id>@<entry>.<place>` and `parent_id` (recordstream's
