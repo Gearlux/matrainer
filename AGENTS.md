@@ -226,6 +226,13 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   value is bound from included — the weights by digest and never by path, without `SPACE_NEUTRAL_SETTINGS`; a step
   after the stage never changes it. Two different datas under one id is the one thing it must never give
   (`::test_a_step_a_value_is_bound_from_is_part_of_the_space_id`).
+- **Two models' stages are compared only when `comparable` says so** (user choice 2026-11-30: subjects — model A
+  against B by what each answers): equal space ids, or both an answer of one type of `ANSWER_TYPES` (`Label`,
+  `Probabilities`), one per record, over the same class names (the stage's own `classes`, else its package's) — the
+  space id itself is never relaxed, so two models' latents stay two spaces. `CompareStages` reads both through
+  `ModelStage` (each package's own graph), refuses before the first record with `comparable`'s words, and writes
+  `agree` and, for probabilities, `distance` (half the summed differences). Nothing is built to answer
+  `comparable`. (`tests/test_compare_stages.py`)
 - `AnalysisModel.forward` / `internal_model` reach the network through the step's OWN op (`forward(batch, gradients=)`,
   `loaded_model()`, duck-typed: recordstream's `ModelPredict`) — never a second load of the weights or a hook of
   their own, and no torch import here. `forward` runs one step only (`from_` = the entry it reads, `to` = its raw

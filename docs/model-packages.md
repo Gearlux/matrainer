@@ -345,6 +345,34 @@ written, so asking for it builds nothing and reads no weights. So:
 
 Compare, or keep under one name, only data whose ids are equal.
 
+### Two models compared record by record: `comparable`, `CompareStages`
+
+Two models' latent vectors are two spaces, so they are never compared with each other. Their ANSWERS can be: a `Label`
+or `Probabilities` over the same class names means the same thing whichever model gave it. `comparable(a, b, to)`
+says whether stage `to` of package `a` and of package `b` may be compared — `None` when they may (equal space ids, or
+one answer type per record over the same classes), else why not:
+
+```python
+comparable(a, b, "output")    # None: two Labels over ['cat', 'dog']
+comparable(a, b, "latent")    # "stage 'latent' of … (Embedding, space 1f…) and of … (Embedding, space 9c…) are two spaces — …"
+```
+
+`CompareStages(a, b, to)` is the op that reads the stage of both packages for each record and writes what they say of
+it: `agree` (two labels equal, or two sets of probabilities with the same top class) and, for probabilities,
+`output_distance` — half the summed differences, 0 for the same answer and 1 for answers sharing nothing. Two stages
+that cannot be compared are refused before the first record is read.
+
+```yaml
+ops:
+  - !class:matrainer.model_stages.CompareStages
+    a: $PROJECT_ROOT/runs/resnet/package
+    b: $PROJECT_ROOT/runs/vit/package
+    to: probabilities          # a stage of type Probabilities in both packages
+```
+
+The record keeps everything it carried, so the two entries are columns like any other: filter and keep `agree =
+false` as a slice, or sum `output_distance` up over a dataset.
+
 ### The box level of a detector: `PoolBoxes`
 
 A detector's features belong to the whole picture. `PoolBoxes` gives each box a vector of its own by pooling a

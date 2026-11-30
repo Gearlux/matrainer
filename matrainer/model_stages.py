@@ -63,14 +63,17 @@ StageReduce = Literal["mean", "deciding"]
 _STAGE_FIELDS = ("step", "entry", "type", "frame", "per", "reduce")
 
 __all__ = [
+    "ANSWER_TYPES",
     "OUTPUT_STAGE",
     "SPACE_NEUTRAL_SETTINGS",
     "STANDARD_STAGES",
     "AnalysisModel",
+    "CompareStages",
     "ModelStage",
     "PoolBoxes",
     "Stage",
     "check_stages",
+    "comparable",
     "complete_stages",
     "package_stages",
     "stage_space_id",
@@ -980,3 +983,139 @@ class PoolBoxes:
             cells = features[:, top:bottom, left:right]
             vectors[row] = cells.mean(axis=(1, 2)) if self.pool == "mean" else cells.max(axis=(1, 2))
         return {**record, self.output: vectors}
+
+
+#: The answers two models may be compared by though each made its own: an answer of one of these types over the same
+#: class names means the same thing whichever model gave it. Any other stage is compared within one space alone.
+ANSWER_TYPES = ("Label", "Probabilities")
+
+
+def _classes(path: str, stage: Stage) -> Optional[List[Any]]:
+    """The class names an answer of ``stage`` is over: the stage's own ``classes``, else its package's."""
+    named = stage.more.get("classes") or read_package(path).get("class_names")
+    return list(named) if named else None
+
+
+def comparable(
+    a: str,
+    b: str,
+    to: str = OUTPUT_STAGE,
+    overrides_a: Optional[Mapping[str, Any]] = None,
+    overrides_b: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """Whether stage ``to`` of package ``a`` and of package ``b`` may be compared: ``None`` when they may, else why
+    not, in words.
+
+    They may when they are in one space (equal :func:`stage_space_id`), or when both are an ANSWER of one type of
+    :data:`ANSWER_TYPES`, one per record, over the same class names. The space ids themselves are never relaxed: two
+    models' latent vectors stay two spaces. Nothing is built and no weights are read.
+
+    Args:
+        a: The first package folder.
+        b: The second package folder.
+        to: The stage of each.
+        overrides_a: The overrides package ``a`` is run with.
+        overrides_b: The overrides package ``b`` is run with.
+    """
+    first, second = _stage(a, to, "comparable"), _stage(b, to, "comparable")
+    one, other = stage_space_id(a, to, overrides_a), stage_space_id(b, to, overrides_b)
+    if one == other:
+        return None
+    answers = ", ".join(ANSWER_TYPES)
+    if first.type != second.type or first.type not in ANSWER_TYPES:
+        return (
+            f"stage {to!r} of {a} ({first.type or 'no type'}, space {one}) and of {b} ({second.type or 'no type'}, "
+            f"space {other}) are two spaces — two models are compared in one space, or by an answer ({answers}) "
+            "given once per record over the same classes"
+        )
+    if first.per != "record" or second.per != "record":
+        return f"stage {to!r} gives several answers per record — an answer is compared one per record"
+    named = [_classes(a, first), _classes(b, second)]
+    for path, classes in zip((a, b), named):
+        if classes is None:
+            return f"stage {to!r} of {path} is a {first.type} whose package names no classes — write its class_names"
+    if named[0] != named[1]:
+        return f"stage {to!r}: {a} answers over {named[0]}, {b} over {named[1]} — the same classes are compared"
+    return None
+
+
+def _answer(value: Any) -> Any:
+    """What a ``Label`` holds (its value), or the value itself."""
+    return getattr(value, "value", value)
+
+
+@configurable(category="op", group="model")
+class CompareStages:
+    """Two models' answers to each record, compared: stage ``to`` of package ``a`` and of package ``b``, each read by
+    running its own graph (:class:`ModelStage`).
+
+    The two must be comparable (:func:`comparable`): one space, or an answer — a ``Label`` or ``Probabilities`` — over
+    the same classes; anything else is refused before the first record is read. The record gets ``agree``: whether the
+    two answer the same (two labels equal; two sets of probabilities with the same top class), and for probabilities
+    ``distance``: how far apart they lie — half the summed differences, 0 for the same and 1 for answers sharing
+    nothing. The record keeps everything it carried.
+
+    Args:
+        a: The first package folder.
+        b: The second package folder.
+        to: The stage read of each (``output`` by default).
+        overrides_a: The overrides package ``a`` is run with.
+        overrides_b: The overrides package ``b`` is run with.
+        agree: The entry whether the two agree is written under.
+        distance: The entry how far apart two sets of probabilities lie is written under.
+    """
+
+    def __init__(
+        self,
+        a: str = "",
+        b: str = "",
+        to: str = OUTPUT_STAGE,
+        overrides_a: Optional[Dict[str, Any]] = None,
+        overrides_b: Optional[Dict[str, Any]] = None,
+        agree: str = "agree",
+        distance: str = "output_distance",
+    ) -> None:
+        self.a = a
+        self.b = b
+        self.to = to
+        self.overrides_a: Dict[str, Any] = dict(overrides_a) if overrides_a else {}
+        self.overrides_b: Dict[str, Any] = dict(overrides_b) if overrides_b else {}
+        self.agree = agree
+        self.distance = distance
+        self._read: Optional[Tuple[ModelStage, ModelStage, Stage]] = None
+        self._checked: Optional[Tuple[str, str, str, str, str]] = None
+
+    def _ready(self) -> Tuple[ModelStage, ModelStage, Stage]:
+        settings = (json.dumps(self.overrides_a, default=str), json.dumps(self.overrides_b, default=str))
+        asked = (self.a, self.b, self.to, *settings)
+        if self._read is None or self._checked != asked:
+            if not self.a or not self.b:
+                raise ValueError("CompareStages: name the two packages it compares (a, b)")
+            refused = comparable(self.a, self.b, self.to, self.overrides_a, self.overrides_b)
+            if refused is not None:
+                raise ValueError(f"CompareStages: {refused}")
+            self._read = (
+                ModelStage(path=self.a, to=self.to, overrides=self.overrides_a),
+                ModelStage(path=self.b, to=self.to, overrides=self.overrides_b),
+                _stage(self.a, self.to, "CompareStages"),
+            )
+            self._checked = asked
+        return self._read
+
+    def __call__(self, record: Record) -> Optional[Record]:
+        first, second, stage = self._ready()
+        said = [op(dict(record)) for op in (first, second)]
+        if said[0] is None or said[1] is None:
+            return None
+        one, other = (_answer(result[stage.entry]) for result in said)
+        if stage.type == "Probabilities":
+            p, q = (np.asarray(value, dtype=np.float64).reshape(-1) for value in (one, other))
+            apart = float(0.5 * np.abs(p - q).sum())
+            return {**record, self.agree: bool(int(p.argmax()) == int(q.argmax())), self.distance: apart}
+        return {**record, self.agree: bool(np.array_equal(np.asarray(one), np.asarray(other)))}
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_read"] = None
+        state["_checked"] = None
+        return state

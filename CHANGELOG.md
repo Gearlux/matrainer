@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Two models compared record by record** — `comparable(a, b, to)` says whether stage `to` of two packages may be
+  compared: one space (equal space ids), or one answer per record (`Label`, `Probabilities`) over the same class
+  names; two models' latent vectors stay two spaces. `CompareStages(a, b, to)` writes each record's `agree` and, for
+  probabilities, `output_distance` (half the summed differences), refusing two stages that cannot be compared before
+  the first record.
 - **A stage's data is the type its stage names** — an array a package's step wrote plainly comes back from
   `ModelStage` and `AnalysisModel.transform` as the recordstream item the stage's `type` names: an `Embedding`, a
   `FeatureMap` with the stage's `stride`, `Logits`, `Probabilities`, an `Image`, a `Mask`. A predict step of recordstream's
