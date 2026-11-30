@@ -198,6 +198,10 @@ imported by `import matrainer`. (`tests/services/`, `::test_the_module_imports_n
   MARKERS: never a built graph, a loaded weight or a `role:` key in the graph. A written field wins, field by
   field (`complete_stages`); a `frame`, the input's type and a tap's stage are never guessed; no single predict
   step = nothing read, never a refusal (`::TestTheStandardStagesAreReadOffThePredictStep`).
+- A stage's value is read as the item its `type` names (`_typed`): a PLAIN numpy array becomes the recordstream array
+  item (`get_item_type`, an `NDArrayItem` subclass) with the stage's own fields for its attributes (`stride`); an item,
+  a tensor, an unknown or non-array type are left as they are — never a conversion of a tensor, never a type guessed
+  from a shape (`tests/test_model_stages.py::TestAStagesValueComesBackInTheTypeItNames`).
 - `ModelStage` reads a stage by running the package's OWN graph up to the stage's step — never a second copy of a
   preprocessing or a hook of its own; an entry inside the network is the predict step's (`ModelPredict(taps=,
   raw=)`). It builds and runs ONLY the steps the stage needs (`_steps_needed`: the steps its record comes from and

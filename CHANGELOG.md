@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **A stage's data is the type its stage names** — an array a package's step wrote plainly comes back from
+  `ModelStage` and `AnalysisModel.transform` as the recordstream item the stage's `type` names: an `Embedding`, a
+  `FeatureMap` with the stage's `stride`, `Logits`, `Probabilities`, an `Image`, a `Mask`. A predict step of recordstream's
+  new `kind: embedding` gives an `output` stage of `type: Embedding`, one vector per record.
 - **A metric row per box** — a record per box (recordstream's `BoxesToRecords`) is scored like any record: its row is
   kept by `Derive` under the box's id (`<picture>@target.0`) and read back by `kept_rows`, `fold` and `folded`. A
   metric says which set of boxes its row adds up over with the class attribute `RecordMetric.per_box`

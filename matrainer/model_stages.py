@@ -186,6 +186,7 @@ _PREDICTIONS: Dict[str, _Prediction] = {
     "detection": _Prediction("Boxes", "", "detection", "Boxes"),
     "segmentation": _Prediction("Mask", "_mask", "record", ""),
     "restoration": _Prediction("Image", "", "record", ""),
+    "embedding": _Prediction("Embedding", "", "record", ""),
 }
 
 
@@ -486,7 +487,7 @@ def _reduced(value: Any, stage: Stage, path: str) -> Any:
     scores = value.scores if isinstance(value, Boxes) else value.get("scores") if isinstance(value, Mapping) else None
     if scores is None:
         raise ValueError(
-            f"{said} (a {type(value).__name__}) carries no scores to decide by — the deciding sample is the one "
+            f"{said} ({_a(type(value).__name__)}) carries no scores to decide by — the deciding sample is the one "
             "that scores highest, read from a Boxes' `scores` or from the `scores` of a mapping of arrays. Declare "
             "`reduce: mean` for a stage of plain rows"
         )
@@ -494,13 +495,37 @@ def _reduced(value: Any, stage: Stage, path: str) -> Any:
 
 
 @configurable(category="op", group="model")
+def _a(name: str) -> str:
+    """``name`` with its article: ``an Embedding``, ``a ndarray``."""
+    return f"{'an' if name[:1] in 'AEIOU' else 'a'} {name}"
+
+
+def _typed(value: Any, stage: Stage) -> Any:
+    """``value`` as the item type ``stage`` names: a plain array a step wrote, given the type the stage says it is
+    (``type: FeatureMap``, with the stage's ``stride``) — recordstream's array items only. A value that already is
+    an item, a tensor, and a type that is no array item (``Label``, ``Boxes``) are left as they are."""
+    if not stage.type or type(value) is not np.ndarray:
+        return value
+    from recordstream.items import NDArrayItem, get_item_type
+
+    try:
+        cls = get_item_type(stage.type)
+    except KeyError:
+        return value
+    if not (isinstance(cls, type) and issubclass(cls, NDArrayItem)):
+        return value
+    return cls(value, **{name: stage.more[name] for name in cls._item_attrs if name in stage.more})
+
+
 class ModelStage:
     """Take a record to a stage of a model package: the package's graph, run up to the stage's step.
 
     The record that comes back is the package's own record at that step, so it holds the stage's entry and
-    everything the earlier steps wrote. Only the steps the stage needs are built and run — the steps its record
-    comes from and the steps a value is bound from — so a stage before the network neither reads the weights
-    nor runs the model. The package is read on first use and again when a setting changes.
+    everything the earlier steps wrote. The entry is what the stage says it is: an array a step wrote plainly comes
+    back as the recordstream item the stage's ``type`` names (an ``Embedding``, a ``FeatureMap`` with its stride).
+    Only the steps the stage needs are built and run — the steps its record comes from and the steps a value is
+    bound from — so a stage before the network neither reads the weights nor runs the model. The package is read
+    on first use and again when a setting changes.
 
     A stage that gives several samples for one record (its ``per``: a detector's detections, a windowing model's
     windows) is read at one of three levels (``per``):
@@ -620,6 +645,9 @@ class ModelStage:
                 f"ModelStage: stage {self.to!r} of {self.path} says its data is under {stage.entry!r}, and step "
                 f"{stage.step!r} wrote no such entry (it holds: {sorted(result)})"
             )
+        typed = _typed(result[stage.entry], stage)
+        if typed is not result[stage.entry]:
+            result = {**result, stage.entry: typed}
         names = [stage.entry] + ([self.output] if self.output and self.output != stage.entry else [])
         if stage.per != "record" and self.per == stage.per:
             made = _sample_records(result, stage, self.path)

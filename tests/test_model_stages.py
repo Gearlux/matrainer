@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterator, List, get_args
 
 import numpy as np
 import pytest
-from recordstream.items import Label
+from recordstream.items import Embedding, FeatureMap, Label, Mask
 from recordstream.ops.predict import PredictKind
 from recordstream.record_id import MADE_FROM, MadeFrom, box_region, derived_id
 
@@ -376,6 +376,8 @@ class _Answers:
             return [dict(one) for _ in batch]
         if self.kind == "classification":
             return np.tile(np.array([[0.2, 0.8]]), (len(batch), 1))
+        if self.kind == "embedding":
+            return np.tile(np.array([[1.0, 2.0, 3.0]]), (len(batch), 1))
         return np.zeros((len(batch), 3, 4, 4))
 
 
@@ -472,6 +474,7 @@ class TestTheStandardStagesAreReadOffThePredictStep:
             "detection": ("predictions", "Boxes", "detection", "Boxes"),
             "segmentation": ("predictions_mask", "Mask", "record", ""),
             "restoration": ("predictions", "Image", "record", ""),
+            "embedding": ("predictions", "Embedding", "record", ""),
         }
         assert set(expected) == set(get_args(PredictKind))
         for kind, (entry, type_, per, raw_type) in expected.items():
@@ -597,6 +600,37 @@ flow:
     bind: {value: "side[x]"}
 outputs: post
 """
+
+
+class TestAStagesValueComesBackInTheTypeItNames:
+    """A step writes a plain array; the stage says what it is (``type: FeatureMap``), and that is what is read."""
+
+    def _read(self, source: Path, out: Path, kind: str, to: str, stages: Any = None) -> Any:
+        path = PackageModel(
+            graph=str(_write(source, _KIND_GRAPH.format(kind=kind))), output_dir=str(out), stages=stages
+        ).run()
+        read = ModelStage(path=path, to=to)({"image": np.zeros((4, 4, 3), dtype=np.float32)})
+        assert read is not None
+        return read[package_stages(path)[to].entry]
+
+    def test_an_encoders_vector_is_an_embedding(self, source: Path, tmp_path: Path) -> None:
+        vector = self._read(source, tmp_path / "pkg", "embedding", "output")
+        assert isinstance(vector, Embedding) and vector.tolist() == [1.0, 2.0, 3.0]
+
+    def test_a_feature_map_carries_the_stride_its_stage_states(self, source: Path, tmp_path: Path) -> None:
+        stages = {"model_output": {"type": "FeatureMap", "stride": 4}}
+        planes = self._read(source, tmp_path / "pkg", "restoration", "model_output", stages)
+        assert isinstance(planes, FeatureMap) and planes.stride == 4 and planes.shape == (3, 4, 4)
+
+    def test_a_mask_written_as_an_array_is_a_mask(self, source: Path, tmp_path: Path) -> None:
+        assert isinstance(self._read(source, tmp_path / "pkg", "segmentation", "output"), Mask)
+
+    def test_a_type_that_is_no_array_item_and_a_stage_naming_none_leave_the_value_as_it_is(
+        self, source: Path, tmp_path: Path
+    ) -> None:
+        assert isinstance(self._read(source, tmp_path / "label", "classification", "output"), Label)
+        raw = self._read(source, tmp_path / "raw", "classification", "model_output")
+        assert type(raw) is np.ndarray, "the raw answer's stage names no type"
 
 
 class TestAStageRunsAndLoadsOnlyWhatItNeeds:
@@ -1072,8 +1106,8 @@ class TestOneSamplePerRecordByTheStagesRule:
         with pytest.raises(ValueError) as deciding:
             ModelStage(path=plain, to="latent", per="record")(_signal(1, 2, 9, 4))
         assert str(deciding.value) == (
-            f"ModelStage: stage 'latent' of {plain} declares `reduce: deciding`, and its entry 'window_latent' (a "
-            "ndarray) carries no scores to decide by — the deciding sample is the one that scores highest, read "
+            f"ModelStage: stage 'latent' of {plain} declares `reduce: deciding`, and its entry 'window_latent' (an "
+            "Embedding) carries no scores to decide by — the deciding sample is the one that scores highest, read "
             "from a Boxes' `scores` or from the `scores` of a mapping of arrays. Declare `reduce: mean` for a stage "
             "of plain rows"
         )

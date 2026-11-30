@@ -161,6 +161,7 @@ The predict step's `kind` gives `type` and `per` where it fixes them:
 | `detection` | `type: Boxes`, `per: detection` | `type: Boxes`, `per: detection` |
 | `segmentation` | `type: Mask`, the entry `<output>_mask` | |
 | `restoration` | `type: Image` | |
+| `embedding` | `type: Embedding` (an encoder's one vector per record) | |
 
 A package may declare stages of its own beside these. Each stage names a top-level step of the graph and an
 entry; `type`, `frame` (`record` or `model`) and `per` (what one record gives there: `record`, or what there are
@@ -168,6 +169,11 @@ several of) are for the reader, `reduce` names how a stage of several gives one 
 below), and anything else written (a `stride`) is kept. A stage naming a step the graph
 does not have, and stages without an `output`, are refused when the package is written. The package file lists
 the stages in the order a record meets them.
+
+A stage's `type` is also what is read there. An array a step wrote plainly comes back from `ModelStage` and
+`AnalysisModel.transform` as the recordstream item its stage names — an `Embedding`, a `FeatureMap` carrying the
+stage's `stride`, `Logits`, `Probabilities`, an `Image`, a `Mask`. A value that already is an item, a tensor, and a
+type that is no array item (`Label`, `Boxes`) come back as they are.
 
 Nothing is read off a graph whose returned step has no predict step before it, has several, or holds it inside a
 subgraph: write each stage whole, `step` and `entry` included. The same goes for one stage whose entry the graph
