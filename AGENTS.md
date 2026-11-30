@@ -13,7 +13,7 @@ Experiment tracking plus the workspace's shared trainer machinery (user-authoriz
 |---|---|
 | tracking | `tracking/`: `Tracker` + `TrackerGroup` (`base.py`); `ResilientTracker` (`resilient.py`); six backends, one file each (csv, mlflow, tensorboard, wandb, aim, clearml); `manifest.py`, `provenance.py`, `render.py`, `system.py` |
 | trainer API | `TrainerRunnable` (`runnable.py`) → family bases `TorchTrainerRunnable`, `KerasTrainerRunnable` → machinery bases `LightningRunnable`, `TorchLoopRunnable`, `FastaiRunnable`, `KerasRunnable`, `TensorFlowRunnable`, `HuggingFaceRunnable`, `JaxLoopRunnable`, `MlxLoopRunnable` |
-| framework-free | `metric_slots`, `metric_names`, `metric_functions`, `record_metrics`, `uri`, `run_names`, `checkpoints`, `artifacts`, `model_package`, `model_stages` |
+| framework-free | `metric_slots`, `metric_names`, `metric_functions`, `record_metrics`, `uri`, `run_names`, `run_folders`, `checkpoints`, `artifacts`, `model_package`, `model_stages` |
 | `matrainer.torch` | `load_lightning_checkpoint`, `TorchModelFile`, metric helpers, `resolve_device`, dump spellings |
 | CLI | `cli.py` (factory), `console.py` (the `matrainer` binary), `_exports.py`, `sweep/` |
 
@@ -69,6 +69,10 @@ task semantics. A collate or batch reader written here belongs in recordstream.
   (`build_checkpoint_callbacks`). System metrics stay framework-free in `tracking.system`.
 - Run names: `generate_run_name(prefix=run_prefix(task))`, never a bespoke timestamp or uuid;
   `run_prefix` is many-to-one and never raises (`tests/test_run_names.py`).
+- Numbered run folders (`run_folders.py`, `docs/run-folders.md`): a run is a FOLDER named `run<number>`; the newest is
+  the highest number, never a date (a copy to another disk dates the folder anew); `next_run` creates nothing (the
+  trainer makes the folder, so a dry run uses up no number); `last_run(file=)` refuses a newest run without the
+  file and never takes an older run in its place. §21. (`tests/test_run_folders.py`)
 - `matrainer.artifacts` delegates to `LabelMap.save`/`.load` and is a no-op on `None`
   (`tests/test_artifacts.py`).
 

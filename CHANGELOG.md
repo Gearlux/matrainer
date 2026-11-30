@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Numbered run folders** — `next_run(folder)` names the folder this run writes into (one past the highest
+  `run<number>`, `run001` in an empty folder) and `last_run(folder, file=None)` the newest run or a file in it, so a
+  config keeps every run and carries on from the newest without naming it. The order is the number, never a date;
+  nothing is created; a newest run without the file is refused, never replaced by an older one.
 - **Two models compared record by record** — `comparable(a, b, to)` says whether stage `to` of two packages may be
   compared: one space (equal space ids), or one answer per record (`Label`, `Probabilities`) over the same class
   names; two models' latent vectors stay two spaces. `CompareStages(a, b, to)` writes each record's `agree` and, for

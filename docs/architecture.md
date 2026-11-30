@@ -1867,3 +1867,32 @@ A row per box computed from the picture's own matching (a metric that writes eac
 picture), which would let a matching metric be read per box; telling apps which metrics may be read per box
 (`list_metrics`). What you may not do: let a metric without `per_box` score a box's record; read a box's set from an
 id in matrainer; or make a box record of matrainer's own.
+
+## 21. A run folder is numbered, and its order is the number (2026-11-30)
+
+### Context
+
+A training config named one output folder, so a second training overwrote the first (or Lightning appended `-v1`
+to the checkpoint's name and the evaluation config was edited to read `last-v1.ckpt`). A training that carries on
+from the previous one, and an evaluation of the newest training, had to name that run by hand after every training.
+
+Measured on 2026-11-30: a run folder copied to another disk was dated the day of the copy; its files kept the day of
+the training. A run's date says when it reached the disk, not when it ran.
+
+### Decision
+
+- A run is a folder named `run` and a number (`run001`); `next_run(folder)` names one past the highest number and
+  `last_run(folder, file=None)` the highest. The order is the number. A run's date is never read.
+- Both are builder functions a config builds (`!class:matrainer.run_folders.next_run`), not interpolation in the
+  config loader: the folder is read when the config is built, a refusal names the YAML line, and the loader keeps its
+  one placeholder grammar.
+- Nothing is created. The trainer makes the folder when it writes. So a dry run uses up no number, and both functions
+  read the folder before the run writes: in one config `last_run` and `next_run` give `run001` and `run002` in either
+  build order.
+- A newest run without the requested file (killed before its first checkpoint, or still training) is refused. Taking
+  the run before it would carry on from, or evaluate, a model nobody asked for, silently.
+
+### Accepted cost
+
+Two trainings started into one folder before either writes get one number. Starting them a moment apart, or into
+two folders, avoids it; a lock would be a store of its own for a case not yet met.
