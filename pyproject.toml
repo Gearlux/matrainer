@@ -148,6 +148,8 @@ matrainer-torch-model-file = "matrainer.torch.model_file"
 # framework), so a graph editor's palette and an MCP discovery service list them.
 matrainer-model-package = "matrainer.model_package"
 matrainer-model-stages = "matrainer.model_stages"
+# The runs under a folder as a recordstream source (RunFolders), read back from what a training left.
+matrainer-runs = "matrainer.runs"
 # (The predictions sink moved to recordstream 2026-07-29 — see `recordstream.predictions`, which
 # recordstream discovers through its own entry point; there is no matrainer-sinks group any more.)
 # The Lightning platform: registers the deferred runtime members (torch optimizers / DataLoader /
