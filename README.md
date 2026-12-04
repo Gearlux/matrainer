@@ -112,6 +112,7 @@ run, and list several trackers to log to all of them at once — see
 | choose between MLflow, TensorBoard, CSV, W&B, Aim and ClearML | [Choosing a backend](https://github.com/Gearlux/matrainer/blob/main/docs/backends.md) |
 | know what produced a run, months later | [The run manifest](https://github.com/Gearlux/matrainer/blob/main/docs/run-manifest.md) |
 | keep every run, and name the newest or the next one from a config | [Numbered run folders](https://github.com/Gearlux/matrainer/blob/main/docs/run-folders.md) |
+| read a run back from its folder, or list every run under a folder | [Reading runs back](https://github.com/Gearlux/matrainer/blob/main/docs/runs.md) |
 | track a PyTorch Lightning run | [Tracking a Lightning run](https://github.com/Gearlux/matrainer/blob/main/docs/lightning.md) |
 | build my project's runnable on the shared bases | [The trainer API](https://github.com/Gearlux/matrainer/blob/main/docs/trainer-api.md) |
 | name, average or report my metrics | [Metrics](https://github.com/Gearlux/matrainer/blob/main/docs/metrics.md) |
@@ -130,6 +131,7 @@ run, and list several trackers to log to all of them at once — see
 | [Choosing a backend](https://github.com/Gearlux/matrainer/blob/main/docs/backends.md) | what each backend costs to run, and the three shipped as services |
 | [The run manifest](https://github.com/Gearlux/matrainer/blob/main/docs/run-manifest.md) | automatic provenance, what the `capture_*` calls collect, portable paths, native slots |
 | [Numbered run folders](https://github.com/Gearlux/matrainer/blob/main/docs/run-folders.md) | `run001`, `run002`, …: `next_run` names this run's folder, `last_run` the newest run or a file in it |
+| [Reading runs back](https://github.com/Gearlux/matrainer/blob/main/docs/runs.md) | a run's record and metric table from its folder, and every run under a folder as a recordstream source |
 | [The trainer API](https://github.com/Gearlux/matrainer/blob/main/docs/trainer-api.md) | the four layers, and the checkpoint policies each framework translates |
 | [Tracking a Lightning run](https://github.com/Gearlux/matrainer/blob/main/docs/lightning.md) | the three hookup styles and when to use each |
 | [Metrics](https://github.com/Gearlux/matrainer/blob/main/docs/metrics.md) | per-split slots, the metrics a loop cannot average, metric names, non-scalar reporting |

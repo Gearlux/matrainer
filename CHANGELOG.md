@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Reading runs back** (`matrainer.runs`) — `read_run(folder)` answers a run's record from its folder (name,
+  experiment, status, times, the model its final configuration runs, the input size at a key the caller names,
+  params, final metrics, datasets, outputs), `read_metrics(folder)` its metric table, where a column's final value is
+  its LAST WRITTEN one (a file of alternating validation and training rows answers both), and `find_runs(folder)`
+  every run under a folder. `RunFolders` serves them as a recordstream source.
 - **Numbered run folders** — `next_run(folder)` names the folder this run writes into (one past the highest
   `run<number>`, `run001` in an empty folder) and `last_run(folder, file=None)` the newest run or a file in it, so a
   config keeps every run and carries on from the newest without naming it. The order is the number, never a date;
